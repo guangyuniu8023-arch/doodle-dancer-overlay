@@ -4,11 +4,13 @@ onto any user-supplied photo or video, outputting a single H.264 MP4.
 
 Sandbox-ready pure offline implementation:
 - Strictly 1 dancer per input (never multiple)
-- Runs strictly on Python 3.10+ stdlib + Pillow + NumPy + ffmpeg (no hard cv2 or
-  imageio-ffmpeg requirement; cv2 Haar face cascades are used opportunistically if present)
+- Uses OpenCV (cv2) natively when available for fast C++ resizing/blur, CIE Lab
+  saliency, Haar face/pet-face & HOG person protection, head-crown silhouette
+  perch detection, Canny+HoughLinesP structural ledge detection, and inter-frame
+  video motion avoidance; cleanly falls back to pure Pillow + NumPy if unavailable.
 - Content-aware automatic placement (no fixed coordinates) + smart auto ground line
-- Local-luminance adaptive stroke color/shadow, crisp edge-preserving upscaling,
-  and reference/original/mixed/muted audio modes
+- Local median-luminance adaptive stroke color/shadow, crisp upscaling, and
+  reference/original/mixed/muted audio modes
 - Clean single-MP4 output only (no contact sheets, cover images, or reports)
 """
 
@@ -246,12 +248,16 @@ def sample_video_frames(
 
 
 def resize_alpha_sharp(alpha_u8: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
-    """Resize single-channel uint8 alpha with edge-preserving sharpness (pure Pillow + NumPy)."""
+    """Resize single-channel uint8 alpha with edge-preserving sharpness (OpenCV fast path + Pillow fallback)."""
     src_h, _ = alpha_u8.shape
     scale_ratio = target_h / float(src_h)
-    resample = Image.Resampling.BOX if scale_ratio < 0.95 else Image.Resampling.BICUBIC
-    resized_im = Image.fromarray(alpha_u8, mode="L").resize((target_w, target_h), resample=resample)
-    resized = np.asarray(resized_im, dtype=np.float32) / 255.0
+    if cv2 is not None:
+        interp = cv2.INTER_AREA if scale_ratio < 0.95 else cv2.INTER_CUBIC
+        resized = cv2.resize(alpha_u8.astype(np.float32) / 255.0, (target_w, target_h), interpolation=interp)
+    else:
+        resample = Image.Resampling.BOX if scale_ratio < 0.95 else Image.Resampling.BICUBIC
+        resized_im = Image.fromarray(alpha_u8, mode="L").resize((target_w, target_h), resample=resample)
+        resized = np.asarray(resized_im, dtype=np.float32) / 255.0
     resized = np.clip(resized, 0.0, 1.0)
     if scale_ratio > 1.12:
         k = 1.0 + 0.62 * min(scale_ratio - 1.0, 2.2)
@@ -260,9 +266,12 @@ def resize_alpha_sharp(alpha_u8: np.ndarray, target_w: int, target_h: int) -> np
 
 
 def blur_alpha_map(alpha_f: np.ndarray, sigma: float) -> np.ndarray:
-    """Gaussian-blur a [0, 1] float32 alpha map using Pillow (zero cv2 dependency)."""
+    """Gaussian-blur a [0, 1] float32 alpha map (OpenCV fast path + Pillow fallback)."""
+    sig = max(0.5, float(sigma))
+    if cv2 is not None:
+        return cv2.GaussianBlur(alpha_f, (0, 0), sigmaX=sig, sigmaY=sig)
     u8 = np.clip(np.round(alpha_f * 255.0), 0, 255).astype(np.uint8)
-    blurred = Image.fromarray(u8, mode="L").filter(ImageFilter.GaussianBlur(radius=max(0.5, float(sigma))))
+    blurred = Image.fromarray(u8, mode="L").filter(ImageFilter.GaussianBlur(radius=sig))
     return np.asarray(blurred, dtype=np.float32) / 255.0
 
 
@@ -322,7 +331,8 @@ def sample_region_luma(frames: Sequence[np.ndarray], left_x: int, top_y: int, w:
 
 
 def _integral(arr: np.ndarray) -> np.ndarray:
-    """2D summed-area table with 1-pixel zero top/left border (pure NumPy)."""
+    if cv2 is not None:
+        return cv2.integral(arr.astype(np.float32))
     h, w = arr.shape
     out = np.zeros((h + 1, w + 1), dtype=np.float64)
     out[1:, 1:] = np.cumsum(np.cumsum(arr.astype(np.float64), axis=0), axis=1)
@@ -336,7 +346,8 @@ def _box_mean(integ: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> float:
 
 
 def _box_mean_map(arr: np.ndarray, ksize: int) -> np.ndarray:
-    """Fast box filter over a 2D float32 array using integral images (pure NumPy)."""
+    if cv2 is not None:
+        return cv2.boxFilter(arr.astype(np.float32), cv2.CV_32F, (ksize, ksize))
     h, w = arr.shape
     r = max(1, ksize // 2)
     padded = np.pad(arr.astype(np.float64), ((r, r), (r, r)), mode="edge")
@@ -350,80 +361,90 @@ def _box_mean_map(arr: np.ndarray, ksize: int) -> np.ndarray:
 
 
 def _blur3x3(arr: np.ndarray) -> np.ndarray:
-    """Separable [1, 2, 1] / 4 blur in pure NumPy."""
+    if cv2 is not None:
+        return cv2.GaussianBlur(arr.astype(np.float32), (3, 3), 0.8)
     p = np.pad(arr.astype(np.float32), ((1, 1), (1, 1)), mode="edge")
     v = 0.25 * p[:-2, :] + 0.5 * p[1:-1, :] + 0.25 * p[2:, :]
     return (0.25 * v[:, :-2] + 0.5 * v[:, 1:-1] + 0.25 * v[:, 2:]).astype(np.float32)
 
 
 def _sobel3x3(arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """3x3 Sobel gradients (gx, gy) in pure NumPy."""
+    if cv2 is not None:
+        a = arr.astype(np.float32)
+        return cv2.Sobel(a, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(a, cv2.CV_32F, 0, 1, ksize=3)
     p = np.pad(arr.astype(np.float32), ((1, 1), (1, 1)), mode="edge")
-    gx = (
-        -p[:-2, :-2]
-        + p[:-2, 2:]
-        - 2.0 * p[1:-1, :-2]
-        + 2.0 * p[1:-1, 2:]
-        - p[2:, :-2]
-        + p[2:, 2:]
-    )
-    gy = (
-        -p[:-2, :-2]
-        - 2.0 * p[:-2, 1:-1]
-        - p[:-2, 2:]
-        + p[2:, :-2]
-        + 2.0 * p[2:, 1:-1]
-        + p[2:, 2:]
-    )
+    gx = -p[:-2, :-2] + p[:-2, 2:] - 2.0 * p[1:-1, :-2] + 2.0 * p[1:-1, 2:] - p[2:, :-2] + p[2:, 2:]
+    gy = -p[:-2, :-2] - 2.0 * p[:-2, 1:-1] - p[:-2, 2:] + p[2:, :-2] + 2.0 * p[2:, 1:-1] + p[2:, 2:]
     return gx, gy
 
 
 def _dilate_vertical(arr: np.ndarray, ksize: int = 5) -> np.ndarray:
-    """Vertical max filter of height ksize in pure NumPy."""
+    if cv2 is not None:
+        return cv2.dilate(arr.astype(np.float32), np.ones((ksize, 1), dtype=np.uint8))
     h = arr.shape[0]
     r = ksize // 2
     p = np.pad(arr, ((r, r), (0, 0)), mode="constant", constant_values=0.0)
     return np.maximum.reduce([p[i : i + h, :] for i in range(ksize)])
 
 
-def _load_cascades() -> list[Tuple[Any, int, bool]]:
-    """Load optional OpenCV Haar cascades if cv2 is installed in the environment."""
+def _load_cascades() -> list[Tuple[Any, int, bool, bool]]:
+    """Load OpenCV Haar cascades: (clf, min_neighbors, check_flipped, is_human_face)."""
     if cv2 is None or not hasattr(cv2, "data") or not getattr(cv2.data, "haarcascades", None):
         return []
     base = Path(cv2.data.haarcascades)
     specs = [
-        ("haarcascade_frontalface_alt2.xml", 5, False),
-        ("haarcascade_frontalface_default.xml", 7, False),
-        ("haarcascade_profileface.xml", 6, True),
-        ("haarcascade_frontalcatface_extended.xml", 6, False),
+        ("haarcascade_frontalface_alt2.xml", 5, False, True),
+        ("haarcascade_frontalface_default.xml", 7, False, True),
+        ("haarcascade_profileface.xml", 6, True, True),
+        ("haarcascade_frontalcatface_extended.xml", 6, False, False),
     ]
-    loaded: list[Tuple[Any, int, bool]] = []
-    for fname, min_neighbors, check_flipped in specs:
+    loaded: list[Tuple[Any, int, bool, bool]] = []
+    for fname, min_neighbors, check_flipped, is_human in specs:
         p = base / fname
         if not p.is_file():
             continue
         clf = cv2.CascadeClassifier(str(p))
         if not clf.empty():
-            loaded.append((clf, min_neighbors, check_flipped))
+            loaded.append((clf, min_neighbors, check_flipped, is_human))
     return loaded
 
 
+def _load_hog_people() -> Optional[Any]:
+    if cv2 is None:
+        return None
+    try:
+        hog = cv2.HOGDescriptor()
+        hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+        return hog
+    except Exception:
+        return None
+
+
 def _spectral_residual_saliency(gray_u8: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
-    """Fast Hou & Zhang (2007) Spectral Residual visual saliency in [0, 1] (pure Pillow + NumPy)."""
-    small_im = Image.fromarray(gray_u8, mode="L").resize((64, 64), resample=Image.Resampling.BILINEAR)
-    small = np.asarray(small_im, dtype=np.float32) / 255.0
+    if cv2 is not None:
+        small = cv2.resize(gray_u8, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+    else:
+        small = np.asarray(
+            Image.fromarray(gray_u8, mode="L").resize((64, 64), resample=Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        ) / 255.0
     fft = np.fft.fft2(small)
     log_amp = np.log(np.abs(fft) + 1e-6)
     phase = np.angle(fft)
     avg_log_amp = _box_mean_map(log_amp.astype(np.float32), 3)
     residual = log_amp - avg_log_amp
     sal = np.abs(np.fft.ifft2(np.exp(residual + 1j * phase))) ** 2
-    sal_max = float(np.max(sal))
-    if sal_max < 1e-9:
-        return np.zeros((out_h, out_w), dtype=np.float32)
-    sal_u8 = np.clip(np.round((sal / sal_max) * 255.0), 0, 255).astype(np.uint8)
-    sal_im = Image.fromarray(sal_u8, mode="L").filter(ImageFilter.GaussianBlur(radius=2.5))
-    sal_up = np.asarray(sal_im.resize((out_w, out_h), resample=Image.Resampling.BILINEAR), dtype=np.float32)
+    if cv2 is not None:
+        sal_up = cv2.resize(
+            cv2.GaussianBlur(sal.astype(np.float32), (9, 9), 2.5), (out_w, out_h), interpolation=cv2.INTER_LINEAR
+        )
+    else:
+        sal_max = float(np.max(sal))
+        if sal_max < 1e-9:
+            return np.zeros((out_h, out_w), dtype=np.float32)
+        sal_u8 = np.clip(np.round((sal / sal_max) * 255.0), 0, 255).astype(np.uint8)
+        sal_im = Image.fromarray(sal_u8, mode="L").filter(ImageFilter.GaussianBlur(radius=2.5))
+        sal_up = np.asarray(sal_im.resize((out_w, out_h), resample=Image.Resampling.BILINEAR), dtype=np.float32)
     hi = float(np.percentile(sal_up, 98.5))
     lo = float(np.percentile(sal_up, 10.0))
     if hi - lo < 1e-6:
@@ -431,19 +452,59 @@ def _spectral_residual_saliency(gray_u8: np.ndarray, out_w: int, out_h: int) -> 
     return np.clip((sal_up - lo) / (hi - lo), 0.0, 1.0)
 
 
-def _rgb_to_opponent(rgb_f: np.ndarray) -> np.ndarray:
-    """Perceptual opponent color space (L, R-G, Y-B) in pure NumPy."""
-    r = rgb_f[:, :, 0]
-    g = rgb_f[:, :, 1]
-    b = rgb_f[:, :, 2]
+def _rgb_to_perceptual(small_rgb: np.ndarray) -> np.ndarray:
+    if cv2 is not None:
+        return cv2.cvtColor(small_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    rgb_f = small_rgb.astype(np.float32)
+    r, g, b = rgb_f[:, :, 0], rgb_f[:, :, 1], rgb_f[:, :, 2]
     lum = 0.299 * r + 0.587 * g + 0.114 * b
-    rg = 0.7 * (r - g)
-    yb = 0.5 * (0.5 * (r + g) - b)
-    return np.stack([lum, rg, yb], axis=2)
+    return np.stack([lum, 0.7 * (r - g), 0.5 * (0.5 * (r + g) - b)], axis=2)
 
 
-def _analyze_content_maps(sample_frames: Sequence[np.ndarray]) -> Tuple[int, int, dict[str, np.ndarray]]:
-    """Analyze sampled RGB frames to build face-protection, clutter, saliency, ledge, and luma maps."""
+def _detect_hough_horizontal_ledges(gray_u8: np.ndarray) -> Tuple[np.ndarray, list[Tuple[float, float, float]]]:
+    """Detect clean structural horizontal ledges via Canny+HoughLinesP.
+
+    Returns (ledge_mask, segments) where each segment is (x1_norm, x2_norm, y_norm).
+    """
+    wh, ww = gray_u8.shape
+    ledge_map = np.zeros((wh, ww), dtype=np.float32)
+    segments: list[Tuple[float, float, float]] = []
+    if cv2 is None:
+        return ledge_map, segments
+    edges = cv2.Canny(cv2.GaussianBlur(gray_u8, (5, 5), 1.0), 50, 140)
+    min_len = max(24, int(round(ww * 0.11)))
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 180.0, threshold=32, minLineLength=min_len, maxLineGap=10)
+    if lines is None:
+        return ledge_map, segments
+    for line in lines[:, 0]:
+        x1, y1, x2, y2 = int(line[0]), int(line[1]), int(line[2]), int(line[3])
+        dx, dy = abs(x2 - x1), abs(y2 - y1)
+        if dx >= min_len and dy <= dx * 0.14:
+            cv2.line(ledge_map, (x1, y1), (x2, y2), 1.0, thickness=5)
+            segments.append((min(x1, x2) / float(ww), max(x1, x2) / float(ww), 0.5 * (y1 + y2) / float(wh)))
+    return ledge_map, segments
+
+
+def _find_head_crown_y(gy_abs: np.ndarray, fx: int, fy: int, fbw: int, fbh: int) -> Optional[int]:
+    """Locate the hair/hat top edge directly above a detected face."""
+    wh, ww = gy_abs.shape
+    x0 = max(0, int(round(fx + 0.20 * fbw)))
+    x1 = min(ww, int(round(fx + 0.80 * fbw)))
+    y_bot = max(1, int(round(fy - 0.08 * fbh)))
+    y_top = max(0, int(round(fy - 0.85 * fbh)))
+    if y_bot <= y_top + 4 or x1 <= x0:
+        return None
+    profile = gy_abs[y_top:y_bot, x0:x1].mean(axis=1)
+    best_rel = int(np.argmax(profile))
+    if float(profile[best_rel]) < 35.0:
+        return None
+    return y_top + best_rel
+
+
+def _analyze_content_maps(
+    sample_frames: Sequence[np.ndarray],
+) -> Tuple[int, int, dict[str, np.ndarray], list[Tuple[float, float, float]], list[Tuple[float, float, float]]]:
+    """Analyze sampled RGB frames to build maps, head crowns, and structural horizontal ledges."""
     fh, fw = sample_frames[0].shape[:2]
     max_side = 480
     if max(fw, fh) > max_side:
@@ -454,6 +515,7 @@ def _analyze_content_maps(sample_frames: Sequence[np.ndarray]) -> Tuple[int, int
         ww, wh = fw, fh
 
     cascades = _load_cascades()
+    hog = _load_hog_people()
     min_face = max(20, int(round(min(ww, wh) * 0.045)))
     std_k = max(7, int(round(min(ww, wh) * 0.032)) | 1)
 
@@ -462,26 +524,58 @@ def _analyze_content_maps(sample_frames: Sequence[np.ndarray]) -> Tuple[int, int
     busy_agg = np.zeros((wh, ww), dtype=np.float32)
     sal_agg = np.zeros((wh, ww), dtype=np.float32)
     horiz_agg = np.zeros((wh, ww), dtype=np.float32)
+    motion_agg = np.zeros((wh, ww), dtype=np.float32)
     luma_acc = np.zeros((wh, ww), dtype=np.float32)
+    head_crowns: list[Tuple[float, float, float]] = []
+    ledge_segments: list[Tuple[float, float, float]] = []
+    prev_gray_blur: Optional[np.ndarray] = None
 
-    for rgb in sample_frames:
+    for frame_i, rgb in enumerate(sample_frames):
         if (ww, wh) != (fw, fh):
-            small_rgb = np.asarray(
-                Image.fromarray(rgb, mode="RGB").resize((ww, wh), resample=Image.Resampling.BILINEAR),
-                dtype=np.uint8,
-            )
+            if cv2 is not None:
+                small_rgb = cv2.resize(rgb, (ww, wh), interpolation=cv2.INTER_AREA)
+            else:
+                small_rgb = np.asarray(
+                    Image.fromarray(rgb, mode="RGB").resize((ww, wh), resample=Image.Resampling.BILINEAR),
+                    dtype=np.uint8,
+                )
         else:
             small_rgb = rgb
 
-        rgb_f = small_rgb.astype(np.float32)
-        luma = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
-        gray = np.clip(np.round(luma), 0, 255).astype(np.uint8)
+        if cv2 is not None:
+            gray = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2GRAY)
+            luma = gray.astype(np.float32)
+        else:
+            rgb_f = small_rgb.astype(np.float32)
+            luma = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
+            gray = np.clip(np.round(luma), 0, 255).astype(np.uint8)
         luma_acc += luma
 
-        # 1. Optional face / pet-face detection when cv2 is available
+        # 0. Video inter-frame motion map
+        cur_blur = _blur3x3(luma)
+        if prev_gray_blur is not None:
+            diff = np.abs(cur_blur - prev_gray_blur)
+            motion_agg = np.maximum(motion_agg, np.clip((diff - 8.0) / 42.0, 0.0, 1.0))
+        prev_gray_blur = cur_blur
+
+        # 1. Local gradients & clutter
+        gx, gy = _sobel3x3(cur_blur)
+        gy_abs = np.abs(gy)
+        grad = np.hypot(gx, gy)
+        grad_norm = np.clip(grad / 80.0, 0.0, 1.0)
+
+        mean_g = _box_mean_map(luma, std_k)
+        mean_sq = _box_mean_map(luma * luma, std_k)
+        local_std = np.sqrt(np.maximum(0.0, mean_sq - mean_g * mean_g))
+        std_norm = np.clip(local_std / 38.0, 0.0, 1.0)
+
+        busy = np.clip(0.55 * grad_norm + 0.45 * std_norm, 0.0, 1.0)
+        busy_agg = np.maximum(busy_agg, busy)
+
+        # 2. Face / pet-face + HOG full-body person protection + head-crown finder
         if cascades and cv2 is not None:
             eq_gray = cv2.equalizeHist(gray)
-            for clf, min_nb, check_flipped in cascades:
+            for clf, min_nb, check_flipped, is_human in cascades:
                 boxes = clf.detectMultiScale(
                     eq_gray, scaleFactor=1.12, minNeighbors=min_nb, minSize=(min_face, min_face)
                 )
@@ -497,12 +591,21 @@ def _analyze_content_maps(sample_frames: Sequence[np.ndarray]) -> Tuple[int, int
                 for fx, fy, fbw, fbh in det_list:
                     if fbw > 0.85 * ww and fbh > 0.85 * wh:
                         continue
+                    crown_y = _find_head_crown_y(gy_abs, fx, fy, fbw, fbh)
                     hx0 = max(0, int(round(fx - 0.35 * fbw)))
                     hx1 = min(ww, int(round(fx + 1.35 * fbw)))
-                    hy0 = max(0, int(round(fy - 0.50 * fbh)))
+                    hy0_default = max(0, int(round(fy - 0.50 * fbh)))
+                    hy0 = max(hy0_default, crown_y + 2) if crown_y is not None else hy0_default
                     hy1 = min(wh, int(round(fy + 1.55 * fbh)))
                     hard_face[hy0:hy1, hx0:hx1] = 1.0
                     soft_protect[hy0:hy1, hx0:hx1] = 1.0
+
+                    # Record human head-crown perch candidate (for single-image or first steady frame)
+                    if is_human and crown_y is not None and frame_i == 0 and len(sample_frames) == 1:
+                        cx_n = (fx + 0.5 * fbw) / float(ww)
+                        cy_n = crown_y / float(wh)
+                        fw_n = fbw / float(ww)
+                        head_crowns.append((cx_n, cy_n, fw_n))
 
                     bx0 = max(0, int(round(fx - 0.65 * fbw)))
                     bx1 = min(ww, int(round(fx + 1.65 * fbw)))
@@ -511,40 +614,45 @@ def _analyze_content_maps(sample_frames: Sequence[np.ndarray]) -> Tuple[int, int
                     if by1 > by0 and bx1 > bx0:
                         soft_protect[by0:by1, bx0:bx1] = np.maximum(soft_protect[by0:by1, bx0:bx1], 0.45)
 
-        # 2. Local clutter / edge & texture density (pure NumPy, absolute-anchored)
-        smooth_g = _blur3x3(luma)
-        gx, gy = _sobel3x3(smooth_g)
-        grad = np.hypot(gx, gy)
-        grad_norm = np.clip(grad / 80.0, 0.0, 1.0)
+        if hog is not None and ww >= 96 and wh >= 140:
+            try:
+                rects, weights = hog.detectMultiScale(small_rgb, winStride=(8, 8), padding=(8, 8), scale=1.08)
+                for (px, py, pw, ph), wt in zip(rects, weights):
+                    if float(wt) < 0.75 or (pw > 0.85 * ww and ph > 0.85 * wh):
+                        continue
+                    px0, py0 = max(0, int(px)), max(0, int(py))
+                    px1, py1 = min(ww, int(px + pw)), min(wh, int(py + ph))
+                    soft_protect[py0:py1, px0:px1] = np.maximum(soft_protect[py0:py1, px0:px1], 0.55)
+            except Exception:
+                pass
 
-        mean_g = _box_mean_map(luma, std_k)
-        mean_sq = _box_mean_map(luma * luma, std_k)
-        local_std = np.sqrt(np.maximum(0.0, mean_sq - mean_g * mean_g))
-        std_norm = np.clip(local_std / 38.0, 0.0, 1.0)
-
-        busy = np.clip(0.55 * grad_norm + 0.45 * std_norm, 0.0, 1.0)
-        busy_agg = np.maximum(busy_agg, busy)
-
-        # 3. Visual subject saliency (Spectral Residual + border-color distinctiveness)
+        # 3. Visual subject saliency (Spectral Residual + CIE Lab border distinctiveness)
         sr_sal = _spectral_residual_saliency(gray, ww, wh)
-        opp = _rgb_to_opponent(rgb_f)
+        perc = _rgb_to_perceptual(small_rgb)
         bw_strip = max(3, int(round(min(ww, wh) * 0.06)))
-        top_med = np.median(opp[:bw_strip, :, :].reshape(-1, 3), axis=0)
+        top_med = np.median(perc[:bw_strip, :, :].reshape(-1, 3), axis=0)
         side_pixels = np.concatenate(
-            [opp[:, :bw_strip, :].reshape(-1, 3), opp[:, -bw_strip:, :].reshape(-1, 3)], axis=0
+            [perc[:, :bw_strip, :].reshape(-1, 3), perc[:, -bw_strip:, :].reshape(-1, 3)], axis=0
         )
         side_med = np.median(side_pixels, axis=0)
-        dist_top = np.linalg.norm(opp - top_med[None, None, :], axis=2)
-        dist_side = np.linalg.norm(opp - side_med[None, None, :], axis=2)
+        dist_top = np.linalg.norm(perc - top_med[None, None, :], axis=2)
+        dist_side = np.linalg.norm(perc - side_med[None, None, :], axis=2)
         border_dist = np.minimum(dist_top, dist_side)
-        border_sal = np.clip(border_dist / 65.0, 0.0, 1.0) * (0.45 + 0.55 * np.clip(busy * 1.8, 0.0, 1.0))
+        denom = 58.0 if cv2 is not None else 65.0
+        border_sal = np.clip(border_dist / denom, 0.0, 1.0) * (0.45 + 0.55 * np.clip(busy * 1.8, 0.0, 1.0))
         sal = np.clip(0.52 * sr_sal + 0.48 * border_sal, 0.0, 1.0)
         sal_agg = np.maximum(sal_agg, sal)
 
-        # 4. Predominantly horizontal edges (ledges, horizons, tables, railings, window bars, heads)
-        horiz = np.where(np.abs(gy) > 1.55 * np.abs(gx), np.abs(gy), 0.0)
-        horiz = np.clip(horiz / 75.0, 0.0, 1.0)
-        horiz = _dilate_vertical(horiz, 5)
+        # 4. Structural horizontal ledges (HoughLinesP + directional Sobel_y)
+        sobel_horiz = np.where(gy_abs > 1.55 * np.abs(gx), gy_abs, 0.0)
+        sobel_horiz = _dilate_vertical(np.clip(sobel_horiz / 75.0, 0.0, 1.0), 5)
+        if cv2 is not None:
+            hough_horiz, segs = _detect_hough_horizontal_ledges(gray)
+            if frame_i == 0:
+                ledge_segments.extend(segs)
+            horiz = np.clip(0.65 * hough_horiz + 0.35 * sobel_horiz, 0.0, 1.0)
+        else:
+            horiz = sobel_horiz
         horiz_agg += horiz
 
     n_frames = float(max(1, len(sample_frames)))
@@ -557,10 +665,11 @@ def _analyze_content_maps(sample_frames: Sequence[np.ndarray]) -> Tuple[int, int
         "busy": _integral(busy_agg),
         "sal": _integral(sal_agg),
         "horiz": _integral(horiz_mean),
+        "motion": _integral(motion_agg),
         "luma": _integral(luma_mean),
         "luma_sq": _integral(luma_mean * luma_mean),
     }
-    return ww, wh, integrals
+    return ww, wh, integrals, head_crowns, ledge_segments
 
 
 def _evaluate_dancer_candidates(
@@ -603,6 +712,7 @@ def _evaluate_dancer_candidates(
             soft_p = _box_mean(integrals["soft_protect"], x0, y0, x1, y1)
             busy = _box_mean(integrals["busy"], x0, y0, x1, y1)
             sal = _box_mean(integrals["sal"], x0, y0, x1, y1)
+            motion = _box_mean(integrals["motion"], x0, y0, x1, y1)
             luma_m = _box_mean(integrals["luma"], x0, y0, x1, y1)
             luma_sq = _box_mean(integrals["luma_sq"], x0, y0, x1, y1)
             luma_std = math.sqrt(max(0.0, luma_sq - luma_m * luma_m)) / 64.0
@@ -624,7 +734,6 @@ def _evaluate_dancer_candidates(
                 else:
                     contrast_bonus = 0.03
 
-            # Real horizontal stage/ledge right under the dancer's feet
             y_feet = int(round(y0 + sh * base_bottom_ratio))
             strip_y0 = max(0, min(wh - 1, y_feet - 1))
             strip_y1 = min(wh, max(strip_y0 + 2, y_feet + max(4, int(round(sh * 0.05)))))
@@ -649,6 +758,7 @@ def _evaluate_dancer_candidates(
                 - 0.85 * soft_p
                 - 1.15 * busy
                 - 0.80 * sal
+                - 0.90 * motion
                 - 0.35 * luma_var_pen
                 + contrast_bonus
                 + perch_bonus
@@ -660,6 +770,7 @@ def _evaluate_dancer_candidates(
                 {
                     "x": float(cx_norm),
                     "y": float(y_feet_norm),
+                    "scale": None,
                     "anchor": "bottom-center",
                     "perched": perched,
                     "score": float(score),
@@ -667,6 +778,7 @@ def _evaluate_dancer_candidates(
                     "soft_protect": float(soft_p),
                     "busy": float(busy),
                     "sal": float(sal),
+                    "motion": float(motion),
                 }
             )
     return candidates
@@ -676,6 +788,8 @@ def auto_plan_dancer(
     ww: int,
     wh: int,
     integrals: dict[str, np.ndarray],
+    head_crowns: Sequence[Tuple[float, float, float]],
+    ledge_segments: Sequence[Tuple[float, float, float]],
     sprite_src_w: int,
     sprite_src_h: int,
     meta: dict,
@@ -696,7 +810,11 @@ def auto_plan_dancer(
     clean_cands = [
         c
         for c in probe_cands
-        if c["hard_face"] < 0.005 and c["soft_protect"] < 0.15 and c["busy"] < 0.22 and c["sal"] < 0.34
+        if c["hard_face"] < 0.005
+        and c["soft_protect"] < 0.15
+        and c["busy"] < 0.22
+        and c["sal"] < 0.34
+        and c["motion"] < 0.18
     ]
     clean_ratio = len(clean_cands) / float(max(1, len(probe_cands)))
 
@@ -705,17 +823,100 @@ def auto_plan_dancer(
     elif clean_ratio >= 0.16:
         chosen_scale = base_scale * 0.92
     else:
-        chosen_scale = base_scale * 0.82
+        chosen_scale = base_scale * 0.84
 
     sw1, sh1 = sprite_dims_work(chosen_scale)
     cands = _evaluate_dancer_candidates(ww, wh, integrals, sw1, sh1, base_bottom_ratio, ink_color)
+
+    # Exact pixel-snapped candidates on detected Hough horizontal ledges (window bars, railings, horizons, tables)
+    margin_x = max(4, int(round(ww * 0.045)))
+    margin_y = max(4, int(round(wh * 0.045)))
+    for x1_n, x2_n, y_n in ledge_segments[:24]:
+        y_feet_px = int(round(y_n * wh))
+        y0_l = y_feet_px - int(round(sh1 * base_bottom_ratio))
+        if y0_l < margin_y or y_feet_px > wh - margin_y:
+            continue
+        for frac in (0.35, 0.50, 0.65):
+            tx_n = x1_n + (x2_n - x1_n) * frac
+            x0_l = int(round(tx_n * ww - sw1 * 0.5))
+            x1_l = x0_l + sw1
+            if x0_l < margin_x or x1_l > ww - margin_x:
+                continue
+            y1_l = min(wh, max(y0_l + 1, y_feet_px - 2))
+            hf = _box_mean(integrals["hard_face"], x0_l, y0_l, x1_l, y1_l)
+            sp = _box_mean(integrals["soft_protect"], x0_l, y0_l, x1_l, y1_l)
+            busy = _box_mean(integrals["busy"], x0_l, y0_l, x1_l, y1_l)
+            sal = _box_mean(integrals["sal"], x0_l, y0_l, x1_l, y1_l)
+            mot = _box_mean(integrals["motion"], x0_l, y0_l, x1_l, y1_l)
+            if hf < 0.005 and busy < 0.24 and sal < 0.34 and mot < 0.15:
+                ledge_score = 1.0 - 0.85 * sp - 1.15 * busy - 0.80 * sal - 0.90 * mot + 0.22
+                cands.append(
+                    {
+                        "x": float(tx_n),
+                        "y": float(y_n),
+                        "scale": chosen_scale,
+                        "anchor": "bottom-center",
+                        "perched": True,
+                        "score": float(ledge_score),
+                        "hard_face": float(hf),
+                        "soft_protect": float(sp),
+                        "busy": float(busy),
+                        "sal": float(sal),
+                        "motion": float(mot),
+                    }
+                )
+
+    # Evaluate thematic head-crown perch candidates when clean headroom exists above a detected face
+    margin_top = max(8, int(round(wh * 0.035)))
+    for cx_n, cy_n, _ in head_crowns:
+        crown_scale = chosen_scale
+        sw_c, sh_c = sprite_dims_work(crown_scale)
+        y_feet_px = int(round(cy_n * wh))
+        y0_c = y_feet_px - int(round(sh_c * base_bottom_ratio))
+        if y0_c < margin_top:
+            crown_scale = max(0.72 * base_scale, chosen_scale * 0.88)
+            sw_c, sh_c = sprite_dims_work(crown_scale)
+            y0_c = y_feet_px - int(round(sh_c * base_bottom_ratio))
+        if y0_c < margin_top:
+            continue
+
+        for dx_n in (0.0, -0.04, 0.04, -0.07, 0.07):
+            tx_n = float(np.clip(cx_n + dx_n, 0.12, 0.88))
+            x0_c = max(0, int(round(tx_n * ww - sw_c * 0.5)))
+            x1_c = min(ww, x0_c + sw_c)
+            y1_c = min(wh, max(y0_c + 1, y_feet_px - 2))
+            if x1_c <= x0_c or y1_c <= y0_c:
+                continue
+            hf = _box_mean(integrals["hard_face"], x0_c, y0_c, x1_c, y1_c)
+            busy = _box_mean(integrals["busy"], x0_c, y0_c, x1_c, y1_c)
+            sal = _box_mean(integrals["sal"], x0_c, y0_c, x1_c, y1_c)
+            mot = _box_mean(integrals["motion"], x0_c, y0_c, x1_c, y1_c)
+            if hf < 0.005 and busy < 0.42 and sal < 0.55 and mot < 0.15:
+                crown_score = 1.0 - 0.80 * busy - 0.55 * sal - 0.90 * mot + 0.42
+                cands.append(
+                    {
+                        "x": tx_n,
+                        "y": float(cy_n),
+                        "scale": crown_scale,
+                        "anchor": "bottom-center",
+                        "perched": True,
+                        "score": float(crown_score),
+                        "hard_face": float(hf),
+                        "soft_protect": 0.0,
+                        "busy": float(busy),
+                        "sal": float(sal),
+                        "motion": float(mot),
+                    }
+                )
+
     cands.sort(key=lambda c: c["score"], reverse=True)
     best = cands[0]
+    final_scale = best["scale"] if best.get("scale") is not None else chosen_scale
 
     return DancerPlacement(
         x=round(best["x"], 4),
         y=round(best["y"], 4),
-        scale=round(chosen_scale, 3),
+        scale=round(final_scale, 3),
         anchor="bottom-center",
         perched=bool(best["perched"]),
     )
@@ -749,7 +950,6 @@ def resolve_auto_ground_line(
     sh_w = max(8, int(round(sprite_h * sy)))
     lx_w = int(round(left_x * sx))
 
-    # Check if there is a real horizontal edge directly under the dancer's feet
     strip_y0 = max(0, min(wh - 1, fy_w - 1))
     strip_y1 = min(wh, max(strip_y0 + 2, fy_w + max(4, int(round(sh_w * 0.05)))))
     strip_x0 = max(0, min(ww - 1, lx_w + int(round(sw_w * 0.14))))
@@ -761,7 +961,6 @@ def resolve_auto_ground_line(
     if requested_line_width is not None:
         return True, float(np.clip(requested_line_width, 0.05, 1.0))
 
-    # Check whether a full-width line at feet_y would cross a face or busy foreground subject
     row_y0 = max(0, fy_w - 3)
     row_y1 = min(wh, max(row_y0 + 2, fy_w + 4))
     row_face = _box_mean(integrals["hard_face"], 0, row_y0, ww, row_y1)
@@ -771,7 +970,6 @@ def resolve_auto_ground_line(
     if row_face < 0.005 and row_sal < 0.24 and row_busy < 0.22:
         return True, 1.0
 
-    # Compact floating stage centered right beneath the dancer's feet
     local_w = float(np.clip((sprite_w * 1.9) / float(max(1, out_w)), 0.18, 0.42))
     return True, local_w
 
@@ -1054,7 +1252,6 @@ def _format_output_path(final_mp4: Path) -> str:
 
 
 def _make_temp_dir(fallback_dir: Path) -> tempfile.TemporaryDirectory:
-    """Create a temporary directory, falling back to fallback_dir if system tmp is unwritable."""
     try:
         return tempfile.TemporaryDirectory(prefix="doodle_dancer_")
     except OSError:
@@ -1074,13 +1271,13 @@ def main() -> int:
         "--x",
         type=float,
         default=None,
-        help="Optional explicit normalized X position 0..1 (omit both --x and --y for content-aware auto placement).",
+        help="Optional explicit normalized X position 0..1 (omit both --x and --y for OpenCV content-aware auto placement).",
     )
     parser.add_argument(
         "--y",
         type=float,
         default=None,
-        help="Optional explicit normalized Y position 0..1 (omit both --x and --y for content-aware auto placement).",
+        help="Optional explicit normalized Y position 0..1 (omit both --x and --y for OpenCV content-aware auto placement).",
     )
     parser.add_argument(
         "--anchor",
@@ -1094,7 +1291,7 @@ def main() -> int:
         "--ground-line",
         choices=["auto", "on", "off"],
         default="auto",
-        help="Horizontal stage line under feet: 'auto' (off when standing on real ledge, smart width in open space), 'on', or 'off'.",
+        help="Horizontal stage line under feet: 'auto' (off on real ledges/head crowns, smart width in open space), 'on', or 'off'.",
     )
     parser.add_argument("--no-ground-line", action="store_true", help="Alias for --ground-line off.")
     parser.add_argument(
@@ -1222,7 +1419,10 @@ def main() -> int:
     # Content analysis when auto placement or auto ground-line is active
     ground_mode = "off" if args.no_ground_line else args.ground_line
     need_content_maps = (args.x is None) or (ground_mode == "auto")
-    ww, wh, integrals = _analyze_content_maps(sample_frames) if need_content_maps else (0, 0, {})
+    if need_content_maps:
+        ww, wh, integrals, head_crowns, ledge_segments = _analyze_content_maps(sample_frames)
+    else:
+        ww, wh, integrals, head_crowns, ledge_segments = 0, 0, {}, [], []
 
     if args.x is not None and args.y is not None:
         placement = DancerPlacement(
@@ -1237,6 +1437,8 @@ def main() -> int:
             ww=ww,
             wh=wh,
             integrals=integrals,
+            head_crowns=head_crowns,
+            ledge_segments=ledge_segments,
             sprite_src_w=sprite_src_w,
             sprite_src_h=sprite_src_h,
             meta=meta,
@@ -1296,7 +1498,6 @@ def main() -> int:
     else:
         shadow_strength = float(np.clip(float(args.shadow), 0.0, 1.0))
 
-    # Lazy cache resized alpha (and optional soft shadow) per animation frame index
     alpha_cache: dict[int, Tuple[np.ndarray, Optional[np.ndarray]]] = {}
     shadow_sigma = max(1.6, target_sprite_h * 0.016)
     shadow_offset = max(1, int(round(target_sprite_h * 0.008)))
