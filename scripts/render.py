@@ -1032,6 +1032,7 @@ def resolve_auto_ground_line(
     ww: int,
     wh: int,
     integrals: dict[str, np.ndarray],
+    head_crowns: Sequence[Tuple[float, float, float]],
     out_w: int,
     out_h: int,
     left_x: int,
@@ -1044,11 +1045,20 @@ def resolve_auto_ground_line(
     """Decide whether to draw a ground line and its width in '--ground-line auto' mode.
 
     - If the dancer stands directly on a real horizontal surface (railing, window bar,
-      horizon, head/hat, shoulder, table), skip the artificial line so it dances on the scene.
+      horizon, head/hat crown, shoulder, table), skip the artificial line so it dances on the scene.
     - Otherwise draw a stage line: full-width if the horizontal row at feet_y is clean and
       face-free, or a compact tapered mini-stage under the dancer's feet so it never slashes
       across faces or foreground subjects.
     """
+    if perched_hint:
+        return False, 0.0
+
+    cx_norm = (left_x + 0.5 * sprite_w) / float(max(1, out_w))
+    fy_norm = feet_y / float(max(1, out_h))
+    for hcx, hcy, hfw in head_crowns:
+        if abs(cx_norm - hcx) <= max(0.12, hfw * 0.55) and abs(fy_norm - hcy) <= 0.055:
+            return False, 0.0
+
     sx = ww / float(max(1, out_w))
     sy = wh / float(max(1, out_h))
     fy_w = int(round(feet_y * sy))
@@ -1061,7 +1071,7 @@ def resolve_auto_ground_line(
     strip_x0 = max(0, min(ww - 1, lx_w + int(round(sw_w * 0.14))))
     strip_x1 = max(strip_x0 + 1, min(ww, lx_w + sw_w - int(round(sw_w * 0.14))))
     ledge = _box_mean(integrals["horiz"], strip_x0, strip_y0, strip_x1, strip_y1)
-    if perched_hint or ledge > 0.27:
+    if ledge > 0.22:
         return False, 0.0
 
     if requested_line_width is not None:
@@ -1593,6 +1603,7 @@ def main() -> int:
             ww=ww,
             wh=wh,
             integrals=integrals,
+            head_crowns=head_crowns,
             out_w=out_w,
             out_h=out_h,
             left_x=left_x,
