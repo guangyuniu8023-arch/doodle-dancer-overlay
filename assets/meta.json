@@ -1,0 +1,21 @@
+{
+  "source_video_id": "7718965905599153083",
+  "title": "我的脑袋住着一座游乐园 · 跳舞小人",
+  "fps": 30.0,
+  "frame_count": 303,
+  "duration_sec": 10.1,
+  "width": 119,
+  "height": 142,
+  "default_x": 0.5,
+  "default_y": 0.5,
+  "default_anchor": "bottom-center",
+  "height_ratio_min_dim": 0.1972,
+  "ground_line_thickness_ratio": 0.0035,
+  "has_ground_line_in_ref": true,
+  "intro_hold_frames": 8,
+  "phases": [
+    {"name": "tpose-kick", "start_sec": 0.0, "end_sec": 2.7},
+    {"name": "arm-swing-shimmy", "start_sec": 2.7, "end_sec": 6.7},
+    {"name": "hands-on-hips-sway", "start_sec": 6.7, "end_sec": 10.1}
+  ]
+}
