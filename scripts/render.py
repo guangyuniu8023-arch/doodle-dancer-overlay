@@ -111,6 +111,15 @@ def detect_media_type(path: Path) -> str:
         return "video"
 
 
+def parse_scale_opt(val: Any) -> Optional[float]:
+    """Parse scale as 'auto'/None or explicit float clamped to [0.25, 3.0]."""
+    if val is None:
+        return None
+    if isinstance(val, str) and val.strip().lower() in ("", "auto"):
+        return None
+    return float(np.clip(float(val), 0.25, 3.0))
+
+
 def parse_hex_color(color_str: str) -> Tuple[int, int, int]:
     s = color_str.strip().lstrip("#")
     if len(s) == 3:
@@ -784,63 +793,146 @@ def _evaluate_dancer_candidates(
     return candidates
 
 
+def _build_free_distance_map(integrals: dict[str, np.ndarray]) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Build physical-obstacle free-space mask and OpenCV L2 distance transform (in working pixels)."""
+    hf = np.diff(np.diff(integrals["hard_face"], axis=0), axis=1)
+    sp = np.diff(np.diff(integrals["soft_protect"], axis=0), axis=1)
+    busy = np.diff(np.diff(integrals["busy"], axis=0), axis=1)
+    mot = np.diff(np.diff(integrals["motion"], axis=0), axis=1)
+    free = ((hf < 0.05) & (sp < 0.45) & (busy < 0.28) & (mot < 0.20)).astype(np.uint8) * 255
+    if cv2 is not None:
+        k5 = np.ones((5, 5), dtype=np.uint8)
+        free = cv2.morphologyEx(free, cv2.MORPH_OPEN, k5)
+        free[0, :] = 0
+        free[-1, :] = 0
+        free[:, 0] = 0
+        free[:, -1] = 0
+        dist = cv2.distanceTransform(free, cv2.DIST_L2, 5)
+        return free, dist
+    free[0, :] = 0
+    free[-1, :] = 0
+    free[:, 0] = 0
+    free[:, -1] = 0
+    return free, None
+
+
+def _estimate_local_scale(
+    free: np.ndarray,
+    dist: Optional[np.ndarray],
+    x_norm: float,
+    y_norm: float,
+    anchor: str,
+    base_h_work: float,
+    min_scale: float = 0.55,
+    max_scale: float = 1.45,
+) -> float:
+    """Measure the obstacle-free pocket size at (x_norm, y_norm) to pick a content-tailored scale."""
+    wh, ww = free.shape
+    px = int(np.clip(round(x_norm * ww), 1, ww - 2))
+    py = int(np.clip(round(y_norm * wh), 1, wh - 2))
+    pad = max(4, int(round(min(ww, wh) * 0.025)))
+
+    def local_radius(cx_p: int, cy_p: int) -> float:
+        if dist is not None:
+            y0, y1 = max(0, cy_p - pad), min(wh, cy_p + pad + 1)
+            x0, x1 = max(0, cx_p - pad), min(ww, cx_p + pad + 1)
+            return float(dist[y0:y1, x0:x1].max())
+        row = free[cy_p, :]
+        col = free[:, cx_p]
+        left_d = next((d for d in range(1, cx_p + 1) if row[cx_p - d] == 0), cx_p)
+        right_d = next((d for d in range(1, ww - cx_p) if row[cx_p + d] == 0), ww - 1 - cx_p)
+        up_d = next((d for d in range(1, cy_p + 1) if col[cy_p - d] == 0), cy_p)
+        down_d = next((d for d in range(1, wh - cy_p) if col[cy_p + d] == 0), wh - 1 - cy_p)
+        return float(min(left_d, right_d, up_d, down_d))
+
+    if anchor == "bottom-center":
+        col_x0, col_x1 = max(0, px - pad), min(ww, px + pad + 1)
+        start_y = max(0, py - max(8, int(round(wh * 0.03))))
+        up_limit = 0
+        for y in range(start_y, -1, -1):
+            if float(free[y, col_x0:col_x1].mean()) < 80.0:
+                up_limit = y
+                break
+        clear_up = max(14.0, float(py - up_limit))
+        mid_y = int(np.clip(round(py - 0.50 * min(clear_up, base_h_work * 1.45)), 1, wh - 2))
+        r_mid = local_radius(px, mid_y)
+        avail_h = min(clear_up * 0.82, max(2.0 * r_mid * 0.95, clear_up * 0.62))
+    elif anchor == "top-center":
+        col_x0, col_x1 = max(0, px - pad), min(ww, px + pad + 1)
+        start_y = min(wh - 1, py + max(8, int(round(wh * 0.03))))
+        down_limit = wh - 1
+        for y in range(start_y, wh):
+            if float(free[y, col_x0:col_x1].mean()) < 80.0:
+                down_limit = y
+                break
+        clear_dn = max(14.0, float(down_limit - py))
+        mid_y = int(np.clip(round(py + 0.50 * min(clear_dn, base_h_work * 1.45)), 1, wh - 2))
+        r_mid = local_radius(px, mid_y)
+        avail_h = min(clear_dn * 0.82, max(2.0 * r_mid * 0.95, clear_dn * 0.62))
+    else:
+        r_local = local_radius(px, py)
+        avail_h = 2.0 * r_local * 0.86
+
+    raw_s = avail_h / max(1.0, base_h_work)
+    return round(float(np.clip(raw_s, min_scale, max_scale)), 3)
+
+
 def auto_plan_dancer(
     ww: int,
     wh: int,
     integrals: dict[str, np.ndarray],
+    free: np.ndarray,
+    dist: Optional[np.ndarray],
     head_crowns: Sequence[Tuple[float, float, float]],
     ledge_segments: Sequence[Tuple[float, float, float]],
     sprite_src_w: int,
     sprite_src_h: int,
     meta: dict,
-    base_scale: float,
+    explicit_scale: Optional[float],
     ink_color: str,
 ) -> DancerPlacement:
-    """Choose a single content-aware placement for the dancing doodle person."""
+    """Choose a single content-aware placement & local-pocket adaptive scale for the dancing doodle person."""
     height_ratio = float(meta["height_ratio_min_dim"])
     base_bottom_ratio = float(meta.get("base_bottom_ratio", 0.993))
+    base_h_work = height_ratio * min(ww, wh)
+    probe_scale = explicit_scale if explicit_scale is not None else 1.0
 
     def sprite_dims_work(scale_val: float) -> Tuple[int, int]:
-        sh = max(16, int(round(height_ratio * min(ww, wh) * scale_val)))
+        sh = max(16, int(round(base_h_work * scale_val)))
         sw = max(16, int(round(sh * (sprite_src_w / float(sprite_src_h)))))
         return sw, sh
 
-    sw0, sh0 = sprite_dims_work(base_scale)
-    probe_cands = _evaluate_dancer_candidates(ww, wh, integrals, sw0, sh0, base_bottom_ratio, ink_color)
-    clean_cands = [
-        c
-        for c in probe_cands
-        if c["hard_face"] < 0.005
-        and c["soft_protect"] < 0.15
-        and c["busy"] < 0.22
-        and c["sal"] < 0.34
-        and c["motion"] < 0.18
-    ]
-    clean_ratio = len(clean_cands) / float(max(1, len(probe_cands)))
+    sw0, sh0 = sprite_dims_work(probe_scale)
+    cands = _evaluate_dancer_candidates(ww, wh, integrals, sw0, sh0, base_bottom_ratio, ink_color)
 
-    if clean_ratio >= 0.36:
-        chosen_scale = base_scale * 1.00
-    elif clean_ratio >= 0.16:
-        chosen_scale = base_scale * 0.92
-    else:
-        chosen_scale = base_scale * 0.84
+    # Size each top grid candidate to its actual local pocket when --scale auto
+    if explicit_scale is None:
+        cands.sort(key=lambda c: c["score"], reverse=True)
+        for c in cands[:24]:
+            c["scale"] = _estimate_local_scale(free, dist, c["x"], c["y"], "bottom-center", base_h_work, 0.56, 1.45)
 
-    sw1, sh1 = sprite_dims_work(chosen_scale)
-    cands = _evaluate_dancer_candidates(ww, wh, integrals, sw1, sh1, base_bottom_ratio, ink_color)
-
-    # Exact pixel-snapped candidates on detected Hough horizontal ledges (window bars, railings, horizons, tables)
+    # Exact pixel-snapped candidates on detected Hough horizontal ledges (sized to local ledge clearance!)
     margin_x = max(4, int(round(ww * 0.045)))
     margin_y = max(4, int(round(wh * 0.045)))
     for x1_n, x2_n, y_n in ledge_segments[:24]:
         y_feet_px = int(round(y_n * wh))
-        y0_l = y_feet_px - int(round(sh1 * base_bottom_ratio))
-        if y0_l < margin_y or y_feet_px > wh - margin_y:
+        if y_feet_px > wh - margin_y:
             continue
+        seg_w_px = max(12.0, (x2_n - x1_n) * ww)
         for frac in (0.35, 0.50, 0.65):
             tx_n = x1_n + (x2_n - x1_n) * frac
-            x0_l = int(round(tx_n * ww - sw1 * 0.5))
-            x1_l = x0_l + sw1
-            if x0_l < margin_x or x1_l > ww - margin_x:
+            if explicit_scale is not None:
+                ledge_scale = explicit_scale
+            else:
+                local_s = _estimate_local_scale(free, dist, tx_n, y_n, "bottom-center", base_h_work, 0.55, 1.40)
+                # Cap gracefully on narrow ledges (e.g. narrow side window panes)
+                max_by_seg = (seg_w_px * 0.85) / max(1.0, base_h_work * (sprite_src_w / float(sprite_src_h)))
+                ledge_scale = round(float(np.clip(min(local_s, max(0.60, max_by_seg)), 0.55, 1.40)), 3)
+            sw_l, sh_l = sprite_dims_work(ledge_scale)
+            y0_l = y_feet_px - int(round(sh_l * base_bottom_ratio))
+            x0_l = int(round(tx_n * ww - sw_l * 0.5))
+            x1_l = x0_l + sw_l
+            if y0_l < margin_y or x0_l < margin_x or x1_l > ww - margin_x:
                 continue
             y1_l = min(wh, max(y0_l + 1, y_feet_px - 2))
             hf = _box_mean(integrals["hard_face"], x0_l, y0_l, x1_l, y1_l)
@@ -854,7 +946,7 @@ def auto_plan_dancer(
                     {
                         "x": float(tx_n),
                         "y": float(y_n),
-                        "scale": chosen_scale,
+                        "scale": ledge_scale,
                         "anchor": "bottom-center",
                         "perched": True,
                         "score": float(ledge_score),
@@ -866,17 +958,26 @@ def auto_plan_dancer(
                     }
                 )
 
-    # Evaluate thematic head-crown perch candidates when clean headroom exists above a detected face
+    # Thematic head-crown perch candidates: sized proportionally to BOTH headroom AND real face width!
     margin_top = max(8, int(round(wh * 0.035)))
-    for cx_n, cy_n, _ in head_crowns:
-        crown_scale = chosen_scale
-        sw_c, sh_c = sprite_dims_work(crown_scale)
+    for cx_n, cy_n, fw_n in head_crowns:
         y_feet_px = int(round(cy_n * wh))
+        headroom_px = float(y_feet_px - margin_top)
+        if headroom_px < base_h_work * 0.52:
+            continue
+
+        if explicit_scale is not None:
+            crown_scale = explicit_scale
+        else:
+            # Proportional to person's real head width (charming ~62% of face width) capped by 84% of headroom
+            face_w_px = fw_n * ww
+            base_w_work = base_h_work * (sprite_src_w / float(sprite_src_h))
+            prop_scale = (face_w_px * 0.62) / max(1.0, base_w_work)
+            max_headroom_scale = (headroom_px * 0.84) / max(1.0, base_h_work)
+            crown_scale = round(float(np.clip(min(prop_scale, max_headroom_scale), 0.55, 1.15)), 3)
+
+        sw_c, sh_c = sprite_dims_work(crown_scale)
         y0_c = y_feet_px - int(round(sh_c * base_bottom_ratio))
-        if y0_c < margin_top:
-            crown_scale = max(0.72 * base_scale, chosen_scale * 0.88)
-            sw_c, sh_c = sprite_dims_work(crown_scale)
-            y0_c = y_feet_px - int(round(sh_c * base_bottom_ratio))
         if y0_c < margin_top:
             continue
 
@@ -911,7 +1012,12 @@ def auto_plan_dancer(
 
     cands.sort(key=lambda c: c["score"], reverse=True)
     best = cands[0]
-    final_scale = best["scale"] if best.get("scale") is not None else chosen_scale
+    if explicit_scale is not None:
+        final_scale = explicit_scale
+    elif best.get("scale") is not None:
+        final_scale = float(best["scale"])
+    else:
+        final_scale = _estimate_local_scale(free, dist, best["x"], best["y"], "bottom-center", base_h_work, 0.56, 1.45)
 
     return DancerPlacement(
         x=round(best["x"], 4),
@@ -1285,7 +1391,11 @@ def main() -> int:
         default=meta["default_anchor"],
         help="Anchor point of the dancer (default bottom-center = feet stand on y).",
     )
-    parser.add_argument("--scale", type=float, default=1.0, help="Size multiplier relative to reference (default 1.0).")
+    parser.add_argument(
+        "--scale",
+        default="auto",
+        help="Size multiplier: 'auto' (adapts 0.55..1.45 to local free space/headroom via OpenCV) or explicit float.",
+    )
     parser.add_argument("--flip", action="store_true", help="Horizontally mirror the dancer.")
     parser.add_argument(
         "--ground-line",
@@ -1356,7 +1466,7 @@ def main() -> int:
     aspect_tuple = parse_aspect(args.aspect)
     opacity = float(np.clip(args.opacity, 0.0, 1.0))
     speed = max(0.1, float(args.speed))
-    base_scale = float(np.clip(args.scale, 0.2, 3.0))
+    explicit_scale = parse_scale_opt(args.scale)
 
     # Load 303-frame dancer alpha pack
     alpha_pack = np.load(ASSETS_DIR / "dancer_alpha.npz")["alpha"]  # (303, H, W) uint8
@@ -1416,19 +1526,28 @@ def main() -> int:
         eff_sample_dur = min(src_dur, target_dur) if (src_dur > 0 and target_dur > 0) else max(src_dur, target_dur)
         sample_frames = sample_video_frames(ffmpeg, input_path, crop_filter, out_w, out_h, eff_sample_dur)
 
-    # Content analysis when auto placement or auto ground-line is active
+    # Content analysis when auto placement, auto scale, or auto ground-line is active
     ground_mode = "off" if args.no_ground_line else args.ground_line
-    need_content_maps = (args.x is None) or (ground_mode == "auto")
+    need_content_maps = (args.x is None) or (explicit_scale is None) or (ground_mode == "auto")
     if need_content_maps:
         ww, wh, integrals, head_crowns, ledge_segments = _analyze_content_maps(sample_frames)
+        free_mask, dist_map = _build_free_distance_map(integrals)
     else:
         ww, wh, integrals, head_crowns, ledge_segments = 0, 0, {}, [], []
+        free_mask, dist_map = np.empty((0, 0), dtype=np.uint8), None
 
     if args.x is not None and args.y is not None:
+        cx_in = float(np.clip(args.x, 0.0, 1.0))
+        cy_in = float(np.clip(args.y, 0.0, 1.0))
+        if explicit_scale is not None:
+            resolved_scale = explicit_scale
+        else:
+            base_h_work = float(meta["height_ratio_min_dim"]) * min(ww, wh)
+            resolved_scale = _estimate_local_scale(free_mask, dist_map, cx_in, cy_in, args.anchor, base_h_work, 0.55, 1.45)
         placement = DancerPlacement(
-            x=float(np.clip(args.x, 0.0, 1.0)),
-            y=float(np.clip(args.y, 0.0, 1.0)),
-            scale=base_scale,
+            x=cx_in,
+            y=cy_in,
+            scale=resolved_scale,
             anchor=args.anchor,
             perched=False,
         )
@@ -1437,12 +1556,14 @@ def main() -> int:
             ww=ww,
             wh=wh,
             integrals=integrals,
+            free=free_mask,
+            dist=dist_map,
             head_crowns=head_crowns,
             ledge_segments=ledge_segments,
             sprite_src_w=sprite_src_w,
             sprite_src_h=sprite_src_h,
             meta=meta,
-            base_scale=base_scale,
+            explicit_scale=explicit_scale,
             ink_color=args.color,
         )
 

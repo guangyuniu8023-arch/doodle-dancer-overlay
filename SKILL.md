@@ -20,7 +20,12 @@ license: "MIT"
      - **人像 / 宠物照**：若头顶或帽子上方有足够空间，优先直接站在人物头顶/帽顶（呼应“我的脑袋住着一座游乐园”）或肩头、宠物头顶；若头顶紧贴画幅上沿放不下，则改站沙发背、桌面、手背或一侧干净留白处。
      - **风景 / 建筑 / 静物照**：优先踩在窗框横梁、栏杆、屋檐/楼顶、山脊线、地平线/海平面、车顶、桌沿或杯口上，关闭额外水平线（`--ground-line off`），让实景本身成为舞台。
    - **留白悬浮舞台（`--ground-line auto` 或 `--ground-line on`）**：若画面没有合适的实景落脚边缘，把小人放到干净的墙面、天空、海面或主体身侧留白区；默认 `--ground-line auto` 会在该水平线穿过人脸/前景主体时自动收短为脚下柔渐隐局部舞台线（绝不横劈人脸），仅在整行都开阔干净时绘制通栏舞台线。
-   - **硬性避让与大小**：绝不遮挡人脸、眼睛、宠物五官、核心主体焦点或画面内重要文字；确保小人头顶与左右张臂范围完整留在画面内不被裁切。头顶/肩头/窗框等紧凑落点可用 `--scale 0.72~0.92`，开阔天空/大景可用 `--scale 0.95~1.15`。
+   - **大小必须随素材景别、主体比例与空间动态变化（严禁每张图都用差不多大的默认尺寸）**：
+     - **微缩袖珍（`--scale 0.50~0.75`）**：远景小人物头顶/帽顶/肩头、杯口、窄窗格、手机/书本边缘、紧凑角落（让小人像真实站在物体上的袖珍小精灵，不显得突兀或压头）。
+     - **常规自然（`--scale 0.85~1.10`）**：中景人像留白侧、中等窗框/栏杆、常规街拍与室内照。
+     - **大胆主角感（`--scale 1.20~1.45`）**：大面积蓝天、开阔海面、草地、纯色极简墙面、远景小人物的大留白风景照（放大成为画面趣味焦点，大气舒展）。
+     - **也可省略 `--scale`（默认 `auto`）**：脚本会用 OpenCV 距离变换与头宽/净空测量，按所选落位周围真实无遮挡空间在 `0.55~1.45` 之间自动定尺寸。
+   - **硬性避让**：绝不遮挡人脸、眼睛、宠物五官、核心主体焦点或画面内重要文字；确保小人头顶与左右张臂范围完整留在画面内不被裁切。
    - **自适应显色**：默认 `--color auto` 与 `--shadow auto` 按小人可见区域中位数亮度自动判断——常规/暗色/蓝天背景输出纯白 `#FFFFFF` 且无暗影；较亮背景自动补柔和暗影；极亮阴天/白墙/雪地自动切深炭灰 `#1E1E22`（舞台线同步变色），也可显式传 `--color "#FFFFFF"` 或 `"#1E1E22"`。
    - **视频素材或交给脚本自动分析时**：省略 `--x` 和 `--y`，脚本会自动跨时间抽取多帧，利用 OpenCV 人脸/头顶轮廓识别、HOG 人物保护、Canny+Hough 水平支撑线与帧间运动避让，自动选出唯一最佳落位（头顶有空间时可自动踩帽顶/头顶，无头顶空间则自动落窗框/栏杆/留白）并自动决定舞台线。
 3. **选择声音模式 (`--audio`)**：
@@ -45,16 +50,19 @@ python3 '<包相对路径>/scripts/render.py' --input '<素材相对路径>' --o
 ## 常用命令示例
 
 ```text
-# 1. 看图借位：让小人踩在人物帽顶/头顶跳舞（关闭额外舞台线）
-python3 '<包相对路径>/scripts/render.py' --input 'inputs/dog.jpg' --out 'outputs/result.mp4' --x 0.52 --y 0.178 --scale 0.76 --ground-line off
+# 1. 看图借位（袖珍比例）：让小人踩在人物帽顶/头顶或杯口跳舞（关闭额外舞台线）
+python3 '<包相对路径>/scripts/render.py' --input 'inputs/dog.jpg' --out 'outputs/result.mp4' --x 0.495 --y 0.172 --scale 0.72 --ground-line off
 
-# 2. 看图借位：让小人站在窗框横梁/栏杆上跳舞（亮阴天自动切深炭灰线条）
-python3 '<包相对路径>/scripts/render.py' --input 'inputs/city.jpg' --out 'outputs/result.mp4' --x 0.36 --y 0.236 --scale 0.88 --ground-line off
+# 2. 看图借位（中等比例，省略 --scale 由 OpenCV 自动适配窗格净空）：站在窗框横梁上
+python3 '<包相对路径>/scripts/render.py' --input 'inputs/city.jpg' --out 'outputs/result.mp4' --x 0.36 --y 0.236 --ground-line off
 
-# 3. 留白区自动舞台线：放在左侧灰墙留白，由 auto 自动给脚下配局部短舞台线（不劈人脸）
-python3 '<包相对路径>/scripts/render.py' --input 'inputs/portrait.jpg' --out 'outputs/result.mp4' --x 0.175 --y 0.44 --scale 0.92 --ground-line auto
+# 3. 开阔大留白天空/海景（大胆主角感 1.32）：通栏或自动舞台线
+python3 '<包相对路径>/scripts/render.py' --input 'inputs/seaside.jpg' --out 'outputs/result.mp4' --x 0.50 --y 0.56 --scale 1.32 --ground-line auto
 
-# 4. 视频或全自动内容分析选位（省略 --x/--y，脚本自动找最佳单点落位与舞台线）
+# 4. 留白区自动舞台线与自动尺寸：放在左侧灰墙留白，由 auto 自动配局部短舞台线（不劈人脸）
+python3 '<包相对路径>/scripts/render.py' --input 'inputs/portrait.jpg' --out 'outputs/result.mp4' --x 0.175 --y 0.44 --ground-line auto
+
+# 5. 视频或全自动 OpenCV 内容分析选位、自动缩放与自动舞台线（省略 --x/--y/--scale）
 python3 '<包相对路径>/scripts/render.py' --input 'inputs/clip.mp4' --out 'outputs/result.mp4' --audio mix --bgm-volume 0.75
 ```
 
@@ -66,7 +74,7 @@ python3 '<包相对路径>/scripts/render.py' --input 'inputs/clip.mp4' --out 'o
 | `--out`, `-o` | 必填 | 输出 `.mp4` 相对路径（或输出目录，在该目录下仅生成 `output.mp4`） |
 | `--x`, `--y` | 自动 | 归一化位置坐标 `0.0~1.0`（须成对传入；省略时自动根据画面内容选出唯一最佳落位） |
 | `--anchor` | `bottom-center` | 锚点：`bottom-center`（双脚踩在 `y`）、`center`、`top-center` |
-| `--scale` | `1.0` | 小人缩放倍率（`1.0` 对应参考视频比例） |
+| `--scale` | `auto` | 小人缩放倍率：`auto`（OpenCV 按局部留白口袋/头宽与净空在 `0.55~1.45` 自动适配）或显式数值如 `0.65`、`1.30` |
 | `--flip` | 关 | 水平镜像翻转小人 |
 | `--ground-line` | `auto` | 脚下水平舞台线：`auto`（踩实景边缘自动关闭，留白悬浮按是否避脸自动选通栏或局部短线）、`on`、`off`（或 `--no-ground-line`） |
 | `--line-width` | 自动 | 舞台线宽度比例 `0.05~1.0`（`<1.0` 时两端自然渐隐） |
