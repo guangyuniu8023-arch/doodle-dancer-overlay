@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Overlay the hand-drawn white dancing doodle person (#我的脑袋住着一座游乐园)
-onto any user-supplied photo or video.
+"""Overlay a single hand-drawn dancing doodle person (#我的脑袋住着一座游乐园)
+onto any user-supplied photo or video, outputting a single H.264 MP4.
 
-Supports both static images and arbitrary-duration/FPS videos, with optional
-full-width white ground line, adaptive contrast shadow, color customization,
-and reference/original/mixed/muted audio modes.
+Sandbox-ready pure offline implementation:
+- Strictly 1 dancer per input (never multiple)
+- Runs strictly on Python 3.10+ stdlib + Pillow + NumPy + ffmpeg (no hard cv2 or
+  imageio-ffmpeg requirement; cv2 Haar face cascades are used opportunistically if present)
+- Content-aware automatic placement (no fixed coordinates) + smart auto ground line
+- Local-luminance adaptive stroke color/shadow, crisp edge-preserving upscaling,
+  and reference/original/mixed/muted audio modes
+- Clean single-MP4 output only (no contact sheets, cover images, or reports)
 """
 
 from __future__ import annotations
@@ -19,20 +24,48 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
-import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageFilter, ImageOps
+
+try:
+    import cv2  # type: ignore
+except Exception:
+    cv2 = None
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = SKILL_DIR / "assets"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".jfif"}
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".flv", ".wmv", ".ts", ".mts", ".gif"}
+VALID_ANCHORS = ("bottom-center", "center", "top-center")
+
+
+@dataclass
+class DancerPlacement:
+    x: float
+    y: float
+    scale: float
+    anchor: str
+    perched: bool = False
 
 
 def find_ffmpeg() -> str:
+    which_ff = shutil.which("ffmpeg")
+    if which_ff:
+        return which_ff
+
+    env_ff = os.environ.get("FFMPEG_BINARY") or os.environ.get("IMAGEIO_FFMPEG_EXE")
+    if env_ff and os.path.isfile(env_ff):
+        return env_ff
+
+    for candidate in ("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg"):
+        if os.path.isfile(candidate):
+            return candidate
+
     try:
         import imageio_ffmpeg  # type: ignore
 
@@ -42,15 +75,6 @@ def find_ffmpeg() -> str:
     except Exception:
         pass
 
-    env_ff = os.environ.get("FFMPEG_BINARY") or os.environ.get("IMAGEIO_FFMPEG_EXE")
-    if env_ff and os.path.isfile(env_ff):
-        return env_ff
-
-    which_ff = shutil.which("ffmpeg")
-    if which_ff:
-        return which_ff
-
-    # Fallback: look for sibling project virtualenvs containing imageio_ffmpeg
     repo_root = SKILL_DIR.parent.parent.parent
     for pattern in (
         str(repo_root / ".venv*" / "Lib" / "site-packages" / "imageio_ffmpeg" / "binaries" / "ffmpeg*"),
@@ -61,9 +85,7 @@ def find_ffmpeg() -> str:
             if os.path.isfile(m):
                 return m
 
-    raise FileNotFoundError(
-        "FFmpeg binary not found. Install imageio-ffmpeg (`pip install imageio-ffmpeg`) or ffmpeg on PATH."
-    )
+    raise FileNotFoundError("FFmpeg binary not found on PATH or standard locations.")
 
 
 def detect_media_type(path: Path) -> str:
@@ -71,7 +93,6 @@ def detect_media_type(path: Path) -> str:
     if ext in IMAGE_EXTS:
         return "image"
     if ext in VIDEO_EXTS:
-        # Check if GIF is static (1 frame) or animated
         if ext == ".gif":
             try:
                 with Image.open(path) as im:
@@ -80,7 +101,6 @@ def detect_media_type(path: Path) -> str:
             except Exception:
                 pass
         return "video"
-    # Fallback: try opening as PIL image
     try:
         with Image.open(path) as im:
             im.verify()
@@ -133,7 +153,6 @@ def compute_target_geometry(
         out_w = int(round(out_w * scale))
         out_h = int(round(out_h * scale))
 
-    # Enforce even dimensions >= 64 for H.264 yuv420p
     out_w = max(64, (out_w // 2) * 2)
     out_h = max(64, (out_h // 2) * 2)
     return crop_x, crop_y, crop_w, crop_h, out_w, out_h
@@ -162,7 +181,6 @@ def probe_media_with_ffmpeg(ffmpeg: str, path: Path) -> dict:
         with Image.open(io.BytesIO(proc.stdout)) as im:
             w, h = im.size
     if w == 0 or h == 0:
-        # Parse from stderr fallback
         m_dim = re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})", stderr_text)
         if m_dim:
             w, h = int(m_dim.group(1)), int(m_dim.group(2))
@@ -197,18 +215,55 @@ def probe_audio_duration(ffmpeg: str, path: Path) -> float:
     return 0.0
 
 
+def sample_video_frames(
+    ffmpeg: str,
+    input_path: Path,
+    crop_filter: str,
+    out_w: int,
+    out_h: int,
+    effective_dur: float,
+) -> list[np.ndarray]:
+    """Sample up to 4 representative RGB frames spread across the clip."""
+    if effective_dur > 0.8:
+        ratios = (0.15, 0.40, 0.65, 0.85)
+        seek_times = [min(max(0.0, effective_dur * r), max(0.0, effective_dur - 0.08)) for r in ratios]
+    else:
+        seek_times = [0.0]
+
+    expected_bytes = out_w * out_h * 3
+    frames: list[np.ndarray] = []
+    for seek_t in seek_times:
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", f"{seek_t:.3f}", "-i", str(input_path)]
+        if crop_filter:
+            cmd += ["-vf", crop_filter]
+        cmd += ["-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if len(proc.stdout) == expected_bytes:
+            frames.append(np.frombuffer(proc.stdout, dtype=np.uint8).reshape(out_h, out_w, 3).copy())
+    if not frames:
+        frames.append(np.full((out_h, out_w, 3), 80, dtype=np.uint8))
+    return frames
+
+
 def resize_alpha_sharp(alpha_u8: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
-    """Resize single-channel uint8 alpha with edge-preserving sharpness for upscaling."""
-    src_h, src_w = alpha_u8.shape
+    """Resize single-channel uint8 alpha with edge-preserving sharpness (pure Pillow + NumPy)."""
+    src_h, _ = alpha_u8.shape
     scale_ratio = target_h / float(src_h)
-    interp = cv2.INTER_AREA if scale_ratio < 0.95 else cv2.INTER_CUBIC
-    resized = cv2.resize(alpha_u8.astype(np.float32) / 255.0, (target_w, target_h), interpolation=interp)
+    resample = Image.Resampling.BOX if scale_ratio < 0.95 else Image.Resampling.BICUBIC
+    resized_im = Image.fromarray(alpha_u8, mode="L").resize((target_w, target_h), resample=resample)
+    resized = np.asarray(resized_im, dtype=np.float32) / 255.0
     resized = np.clip(resized, 0.0, 1.0)
     if scale_ratio > 1.12:
-        # Gentle edge slope restoration keeps hand-drawn white strokes razor-sharp at 1080p/4K
         k = 1.0 + 0.62 * min(scale_ratio - 1.0, 2.2)
         resized = np.clip((resized - 0.5) * k + 0.5, 0.0, 1.0)
     return resized
+
+
+def blur_alpha_map(alpha_f: np.ndarray, sigma: float) -> np.ndarray:
+    """Gaussian-blur a [0, 1] float32 alpha map using Pillow (zero cv2 dependency)."""
+    u8 = np.clip(np.round(alpha_f * 255.0), 0, 255).astype(np.uint8)
+    blurred = Image.fromarray(u8, mode="L").filter(ImageFilter.GaussianBlur(radius=max(0.5, float(sigma))))
+    return np.asarray(blurred, dtype=np.float32) / 255.0
 
 
 def compute_placement(
@@ -219,34 +274,506 @@ def compute_placement(
     x_norm: float,
     y_norm: float,
     anchor: str,
+    base_bottom_ratio: float = 0.993,
 ) -> Tuple[int, int, int]:
     """Return (left_x, top_y, feet_y) in pixel coordinates."""
     cx = int(round(x_norm * frame_w))
     ay = int(round(y_norm * frame_h))
     left_x = cx - sprite_w // 2
     if anchor == "bottom-center":
-        top_y = ay - sprite_h
+        top_y = ay - int(round(sprite_h * base_bottom_ratio))
         feet_y = ay
     elif anchor == "top-center":
         top_y = ay
-        feet_y = ay + sprite_h
+        feet_y = ay + int(round(sprite_h * base_bottom_ratio))
     else:  # center
         top_y = ay - sprite_h // 2
-        feet_y = top_y + sprite_h
+        feet_y = top_y + int(round(sprite_h * base_bottom_ratio))
     return left_x, top_y, feet_y
 
 
-def sample_region_luma(rgb_frame: np.ndarray, left_x: int, top_y: int, w: int, h: int) -> float:
-    fh, fw = rgb_frame.shape[:2]
-    x0 = max(0, left_x)
-    y0 = max(0, top_y)
-    x1 = min(fw, left_x + w)
-    y1 = min(fh, top_y + h)
-    if x1 <= x0 or y1 <= y0:
+def sample_region_luma(frames: Sequence[np.ndarray], left_x: int, top_y: int, w: int, h: int) -> float:
+    """Compute representative local background luminance behind the visible dancer strokes.
+
+    Uses the median luminance over the visible interior (excluding bottom margin so a
+    dark ledge/hat/bar right under the dancer's feet does not skew bright sky luma).
+    """
+    lumas: list[float] = []
+    vis_y_end = top_y + max(1, int(round(h * 0.92)))
+    vis_x_pad = int(round(w * 0.08))
+    for rgb_frame in frames:
+        fh, fw = rgb_frame.shape[:2]
+        x0 = max(0, left_x + vis_x_pad)
+        y0 = max(0, top_y + int(round(h * 0.06)))
+        x1 = min(fw, left_x + w - vis_x_pad)
+        y1 = min(fh, vis_y_end)
+        if x1 <= x0 or y1 <= y0:
+            x0, y0 = max(0, left_x), max(0, top_y)
+            x1, y1 = min(fw, left_x + w), min(fh, top_y + h)
+        if x1 <= x0 or y1 <= y0:
+            lumas.append(128.0)
+            continue
+        patch = rgb_frame[y0:y1, x0:x1].astype(np.float32)
+        luma = 0.299 * patch[:, :, 0] + 0.587 * patch[:, :, 1] + 0.114 * patch[:, :, 2]
+        lumas.append(float(np.median(luma)))
+    if not lumas:
         return 128.0
-    patch = rgb_frame[y0:y1, x0:x1].astype(np.float32)
-    luma = 0.299 * patch[:, :, 0] + 0.587 * patch[:, :, 1] + 0.114 * patch[:, :, 2]
-    return float(np.mean(luma))
+    return float(np.percentile(lumas, 75))
+
+
+def _integral(arr: np.ndarray) -> np.ndarray:
+    """2D summed-area table with 1-pixel zero top/left border (pure NumPy)."""
+    h, w = arr.shape
+    out = np.zeros((h + 1, w + 1), dtype=np.float64)
+    out[1:, 1:] = np.cumsum(np.cumsum(arr.astype(np.float64), axis=0), axis=1)
+    return out
+
+
+def _box_mean(integ: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> float:
+    area = max(1, (x1 - x0) * (y1 - y0))
+    total = float(integ[y1, x1] - integ[y0, x1] - integ[y1, x0] + integ[y0, x0])
+    return total / float(area)
+
+
+def _box_mean_map(arr: np.ndarray, ksize: int) -> np.ndarray:
+    """Fast box filter over a 2D float32 array using integral images (pure NumPy)."""
+    h, w = arr.shape
+    r = max(1, ksize // 2)
+    padded = np.pad(arr.astype(np.float64), ((r, r), (r, r)), mode="edge")
+    integ = _integral(padded)
+    y0 = np.arange(h)[:, None]
+    y1 = y0 + (2 * r + 1)
+    x0 = np.arange(w)[None, :]
+    x1 = x0 + (2 * r + 1)
+    sums = integ[y1, x1] - integ[y0, x1] - integ[y1, x0] + integ[y0, x0]
+    return (sums / float((2 * r + 1) ** 2)).astype(np.float32)
+
+
+def _blur3x3(arr: np.ndarray) -> np.ndarray:
+    """Separable [1, 2, 1] / 4 blur in pure NumPy."""
+    p = np.pad(arr.astype(np.float32), ((1, 1), (1, 1)), mode="edge")
+    v = 0.25 * p[:-2, :] + 0.5 * p[1:-1, :] + 0.25 * p[2:, :]
+    return (0.25 * v[:, :-2] + 0.5 * v[:, 1:-1] + 0.25 * v[:, 2:]).astype(np.float32)
+
+
+def _sobel3x3(arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """3x3 Sobel gradients (gx, gy) in pure NumPy."""
+    p = np.pad(arr.astype(np.float32), ((1, 1), (1, 1)), mode="edge")
+    gx = (
+        -p[:-2, :-2]
+        + p[:-2, 2:]
+        - 2.0 * p[1:-1, :-2]
+        + 2.0 * p[1:-1, 2:]
+        - p[2:, :-2]
+        + p[2:, 2:]
+    )
+    gy = (
+        -p[:-2, :-2]
+        - 2.0 * p[:-2, 1:-1]
+        - p[:-2, 2:]
+        + p[2:, :-2]
+        + 2.0 * p[2:, 1:-1]
+        + p[2:, 2:]
+    )
+    return gx, gy
+
+
+def _dilate_vertical(arr: np.ndarray, ksize: int = 5) -> np.ndarray:
+    """Vertical max filter of height ksize in pure NumPy."""
+    h = arr.shape[0]
+    r = ksize // 2
+    p = np.pad(arr, ((r, r), (0, 0)), mode="constant", constant_values=0.0)
+    return np.maximum.reduce([p[i : i + h, :] for i in range(ksize)])
+
+
+def _load_cascades() -> list[Tuple[Any, int, bool]]:
+    """Load optional OpenCV Haar cascades if cv2 is installed in the environment."""
+    if cv2 is None or not hasattr(cv2, "data") or not getattr(cv2.data, "haarcascades", None):
+        return []
+    base = Path(cv2.data.haarcascades)
+    specs = [
+        ("haarcascade_frontalface_alt2.xml", 5, False),
+        ("haarcascade_frontalface_default.xml", 7, False),
+        ("haarcascade_profileface.xml", 6, True),
+        ("haarcascade_frontalcatface_extended.xml", 6, False),
+    ]
+    loaded: list[Tuple[Any, int, bool]] = []
+    for fname, min_neighbors, check_flipped in specs:
+        p = base / fname
+        if not p.is_file():
+            continue
+        clf = cv2.CascadeClassifier(str(p))
+        if not clf.empty():
+            loaded.append((clf, min_neighbors, check_flipped))
+    return loaded
+
+
+def _spectral_residual_saliency(gray_u8: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
+    """Fast Hou & Zhang (2007) Spectral Residual visual saliency in [0, 1] (pure Pillow + NumPy)."""
+    small_im = Image.fromarray(gray_u8, mode="L").resize((64, 64), resample=Image.Resampling.BILINEAR)
+    small = np.asarray(small_im, dtype=np.float32) / 255.0
+    fft = np.fft.fft2(small)
+    log_amp = np.log(np.abs(fft) + 1e-6)
+    phase = np.angle(fft)
+    avg_log_amp = _box_mean_map(log_amp.astype(np.float32), 3)
+    residual = log_amp - avg_log_amp
+    sal = np.abs(np.fft.ifft2(np.exp(residual + 1j * phase))) ** 2
+    sal_max = float(np.max(sal))
+    if sal_max < 1e-9:
+        return np.zeros((out_h, out_w), dtype=np.float32)
+    sal_u8 = np.clip(np.round((sal / sal_max) * 255.0), 0, 255).astype(np.uint8)
+    sal_im = Image.fromarray(sal_u8, mode="L").filter(ImageFilter.GaussianBlur(radius=2.5))
+    sal_up = np.asarray(sal_im.resize((out_w, out_h), resample=Image.Resampling.BILINEAR), dtype=np.float32)
+    hi = float(np.percentile(sal_up, 98.5))
+    lo = float(np.percentile(sal_up, 10.0))
+    if hi - lo < 1e-6:
+        return np.zeros((out_h, out_w), dtype=np.float32)
+    return np.clip((sal_up - lo) / (hi - lo), 0.0, 1.0)
+
+
+def _rgb_to_opponent(rgb_f: np.ndarray) -> np.ndarray:
+    """Perceptual opponent color space (L, R-G, Y-B) in pure NumPy."""
+    r = rgb_f[:, :, 0]
+    g = rgb_f[:, :, 1]
+    b = rgb_f[:, :, 2]
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    rg = 0.7 * (r - g)
+    yb = 0.5 * (0.5 * (r + g) - b)
+    return np.stack([lum, rg, yb], axis=2)
+
+
+def _analyze_content_maps(sample_frames: Sequence[np.ndarray]) -> Tuple[int, int, dict[str, np.ndarray]]:
+    """Analyze sampled RGB frames to build face-protection, clutter, saliency, ledge, and luma maps."""
+    fh, fw = sample_frames[0].shape[:2]
+    max_side = 480
+    if max(fw, fh) > max_side:
+        ratio = max_side / float(max(fw, fh))
+        ww = max(64, int(round(fw * ratio)))
+        wh = max(64, int(round(fh * ratio)))
+    else:
+        ww, wh = fw, fh
+
+    cascades = _load_cascades()
+    min_face = max(20, int(round(min(ww, wh) * 0.045)))
+    std_k = max(7, int(round(min(ww, wh) * 0.032)) | 1)
+
+    hard_face = np.zeros((wh, ww), dtype=np.float32)
+    soft_protect = np.zeros((wh, ww), dtype=np.float32)
+    busy_agg = np.zeros((wh, ww), dtype=np.float32)
+    sal_agg = np.zeros((wh, ww), dtype=np.float32)
+    horiz_agg = np.zeros((wh, ww), dtype=np.float32)
+    luma_acc = np.zeros((wh, ww), dtype=np.float32)
+
+    for rgb in sample_frames:
+        if (ww, wh) != (fw, fh):
+            small_rgb = np.asarray(
+                Image.fromarray(rgb, mode="RGB").resize((ww, wh), resample=Image.Resampling.BILINEAR),
+                dtype=np.uint8,
+            )
+        else:
+            small_rgb = rgb
+
+        rgb_f = small_rgb.astype(np.float32)
+        luma = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
+        gray = np.clip(np.round(luma), 0, 255).astype(np.uint8)
+        luma_acc += luma
+
+        # 1. Optional face / pet-face detection when cv2 is available
+        if cascades and cv2 is not None:
+            eq_gray = cv2.equalizeHist(gray)
+            for clf, min_nb, check_flipped in cascades:
+                boxes = clf.detectMultiScale(
+                    eq_gray, scaleFactor=1.12, minNeighbors=min_nb, minSize=(min_face, min_face)
+                )
+                det_list = [(int(x), int(y), int(w), int(h)) for (x, y, w, h) in boxes] if len(boxes) else []
+                if check_flipped:
+                    flipped = eq_gray[:, ::-1]
+                    fboxes = clf.detectMultiScale(
+                        flipped, scaleFactor=1.12, minNeighbors=min_nb, minSize=(min_face, min_face)
+                    )
+                    if len(fboxes):
+                        for x, y, w, h in fboxes:
+                            det_list.append((ww - int(x) - int(w), int(y), int(w), int(h)))
+                for fx, fy, fbw, fbh in det_list:
+                    if fbw > 0.85 * ww and fbh > 0.85 * wh:
+                        continue
+                    hx0 = max(0, int(round(fx - 0.35 * fbw)))
+                    hx1 = min(ww, int(round(fx + 1.35 * fbw)))
+                    hy0 = max(0, int(round(fy - 0.50 * fbh)))
+                    hy1 = min(wh, int(round(fy + 1.55 * fbh)))
+                    hard_face[hy0:hy1, hx0:hx1] = 1.0
+                    soft_protect[hy0:hy1, hx0:hx1] = 1.0
+
+                    bx0 = max(0, int(round(fx - 0.65 * fbw)))
+                    bx1 = min(ww, int(round(fx + 1.65 * fbw)))
+                    by0 = hy1
+                    by1 = min(wh, int(round(fy + 3.0 * fbh)))
+                    if by1 > by0 and bx1 > bx0:
+                        soft_protect[by0:by1, bx0:bx1] = np.maximum(soft_protect[by0:by1, bx0:bx1], 0.45)
+
+        # 2. Local clutter / edge & texture density (pure NumPy, absolute-anchored)
+        smooth_g = _blur3x3(luma)
+        gx, gy = _sobel3x3(smooth_g)
+        grad = np.hypot(gx, gy)
+        grad_norm = np.clip(grad / 80.0, 0.0, 1.0)
+
+        mean_g = _box_mean_map(luma, std_k)
+        mean_sq = _box_mean_map(luma * luma, std_k)
+        local_std = np.sqrt(np.maximum(0.0, mean_sq - mean_g * mean_g))
+        std_norm = np.clip(local_std / 38.0, 0.0, 1.0)
+
+        busy = np.clip(0.55 * grad_norm + 0.45 * std_norm, 0.0, 1.0)
+        busy_agg = np.maximum(busy_agg, busy)
+
+        # 3. Visual subject saliency (Spectral Residual + border-color distinctiveness)
+        sr_sal = _spectral_residual_saliency(gray, ww, wh)
+        opp = _rgb_to_opponent(rgb_f)
+        bw_strip = max(3, int(round(min(ww, wh) * 0.06)))
+        top_med = np.median(opp[:bw_strip, :, :].reshape(-1, 3), axis=0)
+        side_pixels = np.concatenate(
+            [opp[:, :bw_strip, :].reshape(-1, 3), opp[:, -bw_strip:, :].reshape(-1, 3)], axis=0
+        )
+        side_med = np.median(side_pixels, axis=0)
+        dist_top = np.linalg.norm(opp - top_med[None, None, :], axis=2)
+        dist_side = np.linalg.norm(opp - side_med[None, None, :], axis=2)
+        border_dist = np.minimum(dist_top, dist_side)
+        border_sal = np.clip(border_dist / 65.0, 0.0, 1.0) * (0.45 + 0.55 * np.clip(busy * 1.8, 0.0, 1.0))
+        sal = np.clip(0.52 * sr_sal + 0.48 * border_sal, 0.0, 1.0)
+        sal_agg = np.maximum(sal_agg, sal)
+
+        # 4. Predominantly horizontal edges (ledges, horizons, tables, railings, window bars, heads)
+        horiz = np.where(np.abs(gy) > 1.55 * np.abs(gx), np.abs(gy), 0.0)
+        horiz = np.clip(horiz / 75.0, 0.0, 1.0)
+        horiz = _dilate_vertical(horiz, 5)
+        horiz_agg += horiz
+
+    n_frames = float(max(1, len(sample_frames)))
+    luma_mean = luma_acc / n_frames
+    horiz_mean = horiz_agg / n_frames
+
+    integrals = {
+        "hard_face": _integral(hard_face),
+        "soft_protect": _integral(soft_protect),
+        "busy": _integral(busy_agg),
+        "sal": _integral(sal_agg),
+        "horiz": _integral(horiz_mean),
+        "luma": _integral(luma_mean),
+        "luma_sq": _integral(luma_mean * luma_mean),
+    }
+    return ww, wh, integrals
+
+
+def _evaluate_dancer_candidates(
+    ww: int,
+    wh: int,
+    integrals: dict[str, np.ndarray],
+    sprite_w_px: int,
+    sprite_h_px: int,
+    base_bottom_ratio: float,
+    ink_color: str,
+    grid_n: int = 23,
+) -> list[dict[str, Any]]:
+    """Score single-dancer candidate positions across the whole canvas without any fixed-spot bias."""
+    sw = max(14, min(sprite_w_px, int(ww * 0.75)))
+    sh = max(14, min(sprite_h_px, int(wh * 0.75)))
+    margin_x = max(4, int(round(ww * 0.045)))
+    margin_y = max(4, int(round(wh * 0.045)))
+    max_x0 = max(margin_x, ww - sw - margin_x)
+    max_y0 = max(margin_y, wh - sh - margin_y)
+
+    xs = np.unique(np.round(np.linspace(margin_x, max_x0, grid_n)).astype(int))
+    ys = np.unique(np.round(np.linspace(margin_y, max_y0, grid_n)).astype(int))
+
+    is_auto_color = ink_color.strip().lower() == "auto"
+    if is_auto_color:
+        prefer_light_ink = True
+    else:
+        rgb = parse_hex_color(ink_color)
+        prefer_light_ink = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) > 140.0
+
+    candidates: list[dict[str, Any]] = []
+    for y0 in ys:
+        y1 = min(wh, int(y0 + sh))
+        for x0 in xs:
+            x1 = min(ww, int(x0 + sw))
+            if x1 <= x0 or y1 <= y0:
+                continue
+
+            hard_f = _box_mean(integrals["hard_face"], x0, y0, x1, y1)
+            soft_p = _box_mean(integrals["soft_protect"], x0, y0, x1, y1)
+            busy = _box_mean(integrals["busy"], x0, y0, x1, y1)
+            sal = _box_mean(integrals["sal"], x0, y0, x1, y1)
+            luma_m = _box_mean(integrals["luma"], x0, y0, x1, y1)
+            luma_sq = _box_mean(integrals["luma_sq"], x0, y0, x1, y1)
+            luma_std = math.sqrt(max(0.0, luma_sq - luma_m * luma_m)) / 64.0
+
+            if is_auto_color:
+                contrast_bonus = 0.08 if (20.0 <= luma_m <= 190.0 or luma_m >= 215.0) else 0.02
+            elif prefer_light_ink:
+                if 20.0 <= luma_m <= 185.0:
+                    contrast_bonus = 0.09
+                elif luma_m > 210.0:
+                    contrast_bonus = -0.10 * min(1.0, (luma_m - 210.0) / 45.0)
+                else:
+                    contrast_bonus = 0.03
+            else:
+                if luma_m >= 130.0:
+                    contrast_bonus = 0.09
+                elif luma_m < 80.0:
+                    contrast_bonus = -0.10 * min(1.0, (80.0 - luma_m) / 80.0)
+                else:
+                    contrast_bonus = 0.03
+
+            # Real horizontal stage/ledge right under the dancer's feet
+            y_feet = int(round(y0 + sh * base_bottom_ratio))
+            strip_y0 = max(0, min(wh - 1, y_feet - 1))
+            strip_y1 = min(wh, max(strip_y0 + 2, y_feet + max(4, int(round(sh * 0.05)))))
+            strip_x0 = min(ww - 1, x0 + int(round(sw * 0.14)))
+            strip_x1 = max(strip_x0 + 1, x1 - int(round(sw * 0.14)))
+            ledge = _box_mean(integrals["horiz"], strip_x0, strip_y0, strip_x1, strip_y1)
+            perched = hard_f < 0.005 and busy < 0.25 and sal < 0.35 and ledge > 0.27
+            perch_bonus = min(0.16, (ledge - 0.24) * 0.28) if perched else 0.0
+
+            cx_norm = (x0 + sw * 0.5) / float(ww)
+            cy_norm = (y0 + sh * 0.5) / float(wh)
+            y_feet_norm = float(np.clip(y_feet / float(wh), 0.10, 0.96))
+
+            luma_var_pen = max(0.0, min(1.0, luma_std) - 0.18)
+            edge_dist = min(cx_norm, 1.0 - cx_norm, cy_norm, 1.0 - cy_norm)
+            edge_penalty = 0.07 * max(0.0, (0.15 - edge_dist) / 0.15)
+            y_tiebreak = 0.055 * max(0.0, 1.0 - abs(cy_norm - 0.40) / 0.60)
+
+            score = (
+                1.0
+                - 5.0 * hard_f
+                - 0.85 * soft_p
+                - 1.15 * busy
+                - 0.80 * sal
+                - 0.35 * luma_var_pen
+                + contrast_bonus
+                + perch_bonus
+                + y_tiebreak
+                - edge_penalty
+            )
+
+            candidates.append(
+                {
+                    "x": float(cx_norm),
+                    "y": float(y_feet_norm),
+                    "anchor": "bottom-center",
+                    "perched": perched,
+                    "score": float(score),
+                    "hard_face": float(hard_f),
+                    "soft_protect": float(soft_p),
+                    "busy": float(busy),
+                    "sal": float(sal),
+                }
+            )
+    return candidates
+
+
+def auto_plan_dancer(
+    ww: int,
+    wh: int,
+    integrals: dict[str, np.ndarray],
+    sprite_src_w: int,
+    sprite_src_h: int,
+    meta: dict,
+    base_scale: float,
+    ink_color: str,
+) -> DancerPlacement:
+    """Choose a single content-aware placement for the dancing doodle person."""
+    height_ratio = float(meta["height_ratio_min_dim"])
+    base_bottom_ratio = float(meta.get("base_bottom_ratio", 0.993))
+
+    def sprite_dims_work(scale_val: float) -> Tuple[int, int]:
+        sh = max(16, int(round(height_ratio * min(ww, wh) * scale_val)))
+        sw = max(16, int(round(sh * (sprite_src_w / float(sprite_src_h)))))
+        return sw, sh
+
+    sw0, sh0 = sprite_dims_work(base_scale)
+    probe_cands = _evaluate_dancer_candidates(ww, wh, integrals, sw0, sh0, base_bottom_ratio, ink_color)
+    clean_cands = [
+        c
+        for c in probe_cands
+        if c["hard_face"] < 0.005 and c["soft_protect"] < 0.15 and c["busy"] < 0.22 and c["sal"] < 0.34
+    ]
+    clean_ratio = len(clean_cands) / float(max(1, len(probe_cands)))
+
+    if clean_ratio >= 0.36:
+        chosen_scale = base_scale * 1.00
+    elif clean_ratio >= 0.16:
+        chosen_scale = base_scale * 0.92
+    else:
+        chosen_scale = base_scale * 0.82
+
+    sw1, sh1 = sprite_dims_work(chosen_scale)
+    cands = _evaluate_dancer_candidates(ww, wh, integrals, sw1, sh1, base_bottom_ratio, ink_color)
+    cands.sort(key=lambda c: c["score"], reverse=True)
+    best = cands[0]
+
+    return DancerPlacement(
+        x=round(best["x"], 4),
+        y=round(best["y"], 4),
+        scale=round(chosen_scale, 3),
+        anchor="bottom-center",
+        perched=bool(best["perched"]),
+    )
+
+
+def resolve_auto_ground_line(
+    ww: int,
+    wh: int,
+    integrals: dict[str, np.ndarray],
+    out_w: int,
+    out_h: int,
+    left_x: int,
+    feet_y: int,
+    sprite_w: int,
+    sprite_h: int,
+    perched_hint: bool,
+    requested_line_width: Optional[float],
+) -> Tuple[bool, float]:
+    """Decide whether to draw a ground line and its width in '--ground-line auto' mode.
+
+    - If the dancer stands directly on a real horizontal surface (railing, window bar,
+      horizon, head/hat, shoulder, table), skip the artificial line so it dances on the scene.
+    - Otherwise draw a stage line: full-width if the horizontal row at feet_y is clean and
+      face-free, or a compact tapered mini-stage under the dancer's feet so it never slashes
+      across faces or foreground subjects.
+    """
+    sx = ww / float(max(1, out_w))
+    sy = wh / float(max(1, out_h))
+    fy_w = int(round(feet_y * sy))
+    sw_w = max(8, int(round(sprite_w * sx)))
+    sh_w = max(8, int(round(sprite_h * sy)))
+    lx_w = int(round(left_x * sx))
+
+    # Check if there is a real horizontal edge directly under the dancer's feet
+    strip_y0 = max(0, min(wh - 1, fy_w - 1))
+    strip_y1 = min(wh, max(strip_y0 + 2, fy_w + max(4, int(round(sh_w * 0.05)))))
+    strip_x0 = max(0, min(ww - 1, lx_w + int(round(sw_w * 0.14))))
+    strip_x1 = max(strip_x0 + 1, min(ww, lx_w + sw_w - int(round(sw_w * 0.14))))
+    ledge = _box_mean(integrals["horiz"], strip_x0, strip_y0, strip_x1, strip_y1)
+    if perched_hint or ledge > 0.27:
+        return False, 0.0
+
+    if requested_line_width is not None:
+        return True, float(np.clip(requested_line_width, 0.05, 1.0))
+
+    # Check whether a full-width line at feet_y would cross a face or busy foreground subject
+    row_y0 = max(0, fy_w - 3)
+    row_y1 = min(wh, max(row_y0 + 2, fy_w + 4))
+    row_face = _box_mean(integrals["hard_face"], 0, row_y0, ww, row_y1)
+    row_sal = _box_mean(integrals["sal"], 0, row_y0, ww, row_y1)
+    row_busy = _box_mean(integrals["busy"], 0, row_y0, ww, row_y1)
+
+    if row_face < 0.005 and row_sal < 0.24 and row_busy < 0.22:
+        return True, 1.0
+
+    # Compact floating stage centered right beneath the dancer's feet
+    local_w = float(np.clip((sprite_w * 1.9) / float(max(1, out_w)), 0.18, 0.42))
+    return True, local_w
 
 
 def draw_ground_line(
@@ -259,13 +786,12 @@ def draw_ground_line(
     opacity: float,
     shadow_strength: float,
 ) -> None:
-    """Blend a crisp subpixel-antialiased horizontal white stage line right under the dancer's feet."""
+    """Blend a crisp subpixel-antialiased horizontal stage line right under the dancer's feet."""
     fh, fw = frame.shape[:2]
-    if feet_y < -4 or feet_y > fh + 4 or thickness_px <= 0.0 or opacity <= 0.0:
+    if feet_y < -4 or feet_y > fh + 4 or thickness_px <= 0.0 or opacity <= 0.0 or line_width_norm <= 0.0:
         return
 
     half_t = thickness_px / 2.0
-    # Center line right at feet_y + half_t so top of line meets bottom of feet cleanly
     cy = float(feet_y) + half_t * 0.55
     pad = int(math.ceil(half_t + (6 if shadow_strength > 0 else 2)))
     y0 = max(0, int(math.floor(cy - pad)))
@@ -274,11 +800,9 @@ def draw_ground_line(
         return
 
     ys = np.arange(y0, y1, dtype=np.float32)
-    # Anti-aliased 1D vertical profile matching the 2px white line in reference video
     dist = np.abs(ys - cy)
     line_a_y = np.clip(half_t + 0.5 - dist, 0.0, 1.0) * opacity
 
-    # Horizontal span with optional soft taper when line_width_norm < 1.0
     if line_width_norm >= 0.999:
         x0, x1 = 0, fw
         line_a_x = np.ones((fw,), dtype=np.float32)
@@ -289,7 +813,7 @@ def draw_ground_line(
         if x1 <= x0:
             return
         xs = np.arange(x0, x1, dtype=np.float32)
-        taper = min(24.0, (x1 - x0) * 0.12)
+        taper = min(24.0, (x1 - x0) * 0.14)
         edge_d = np.minimum(xs - x0, (x1 - 1) - xs)
         line_a_x = np.clip(edge_d / max(1.0, taper), 0.0, 1.0)
 
@@ -356,8 +880,7 @@ def mux_audio(
     ref_audio_path: Path,
     soundtrack_override: Optional[Path],
     bgm_volume: float,
-) -> str:
-    """Mux audio onto video_only_mp4 and return the resolved audio mode string."""
+) -> None:
     chosen_bgm = soundtrack_override if soundtrack_override is not None else ref_audio_path
     mode = audio_mode.lower()
     if soundtrack_override is not None and mode == "reference":
@@ -365,12 +888,12 @@ def mux_audio(
 
     if mode == "mute":
         shutil.move(str(video_only_mp4), str(final_mp4))
-        return "mute"
+        return
 
     if mode == "original":
         if not input_has_audio:
             shutil.move(str(video_only_mp4), str(final_mp4))
-            return "mute (input has no audio)"
+            return
         cmd = [
             ffmpeg,
             "-y",
@@ -398,8 +921,7 @@ def mux_audio(
             str(final_mp4),
         ]
         subprocess.run(cmd, check=True)
-        video_only_mp4.unlink(missing_ok=True)
-        return "original"
+        return
 
     if mode == "mix" and input_has_audio and chosen_bgm.is_file():
         fade_st = max(0.0, actual_duration - 0.35)
@@ -442,13 +964,11 @@ def mux_audio(
             str(final_mp4),
         ]
         subprocess.run(cmd, check=True)
-        video_only_mp4.unlink(missing_ok=True)
-        return "mix"
+        return
 
-    # Default: reference / soundtrack (also fallback if mix requested on image/silent video)
     if not chosen_bgm.is_file():
         shutil.move(str(video_only_mp4), str(final_mp4))
-        return "mute (missing audio asset)"
+        return
 
     bgm_dur = probe_audio_duration(ffmpeg, chosen_bgm)
     use_stream_copy = (
@@ -522,28 +1042,23 @@ def mux_audio(
         ]
 
     subprocess.run(cmd, check=True)
-    video_only_mp4.unlink(missing_ok=True)
-    return "soundtrack" if soundtrack_override is not None else "reference"
 
 
-def save_qa_contact_sheet(frames_with_ts: list, out_path: Path) -> None:
-    if not frames_with_ts:
-        return
-    cols, rows = 3, 2
-    sample = frames_with_ts[: cols * rows]
-    h0, w0 = sample[0][1].shape[:2]
-    tw = 420
-    th = max(120, int(round(tw * h0 / float(w0))))
-    grid = Image.new("RGB", (tw * cols, th * rows), (12, 14, 20))
-    draw = ImageDraw.Draw(grid)
-    for i, (ts, rgb) in enumerate(sample):
-        im = Image.fromarray(rgb).resize((tw, th), Image.Resampling.LANCZOS)
-        gx, gy = (i % cols) * tw, (i // cols) * th
-        grid.paste(im, (gx, gy))
-        label = f"{ts:05.2f}s"
-        draw.rectangle([gx + 8, gy + 8, gx + 76, gy + 30], fill=(0, 0, 0))
-        draw.text((gx + 14, gy + 13), label, fill=(255, 255, 255))
-    grid.save(out_path, quality=92)
+def _format_output_path(final_mp4: Path) -> str:
+    """Prefer workspace-relative POSIX path when inside cwd (for sandbox hosts)."""
+    try:
+        rel = final_mp4.relative_to(Path.cwd().resolve())
+        return rel.as_posix()
+    except ValueError:
+        return str(final_mp4)
+
+
+def _make_temp_dir(fallback_dir: Path) -> tempfile.TemporaryDirectory:
+    """Create a temporary directory, falling back to fallback_dir if system tmp is unwritable."""
+    try:
+        return tempfile.TemporaryDirectory(prefix="doodle_dancer_")
+    except OSError:
+        return tempfile.TemporaryDirectory(prefix=".tmp_dancer_", dir=str(fallback_dir))
 
 
 def main() -> int:
@@ -551,15 +1066,25 @@ def main() -> int:
         meta = json.load(f)
 
     parser = argparse.ArgumentParser(
-        description="Overlay the dancing white doodle person (#我的脑袋住着一座游乐园) onto a photo or video."
+        description="Overlay a single dancing doodle person (#我的脑袋住着一座游乐园) onto a photo or video, outputting a single MP4."
     )
     parser.add_argument("--input", "-i", required=True, help="Input image or video path.")
-    parser.add_argument("--out", "-o", required=True, help="Output directory OR direct .mp4 file path.")
-    parser.add_argument("--x", type=float, default=meta["default_x"], help="Normalized X position 0..1 (default 0.50).")
-    parser.add_argument("--y", type=float, default=meta["default_y"], help="Normalized Y position 0..1 (default 0.50).")
+    parser.add_argument("--out", "-o", required=True, help="Output .mp4 file path (or directory for output.mp4).")
+    parser.add_argument(
+        "--x",
+        type=float,
+        default=None,
+        help="Optional explicit normalized X position 0..1 (omit both --x and --y for content-aware auto placement).",
+    )
+    parser.add_argument(
+        "--y",
+        type=float,
+        default=None,
+        help="Optional explicit normalized Y position 0..1 (omit both --x and --y for content-aware auto placement).",
+    )
     parser.add_argument(
         "--anchor",
-        choices=["bottom-center", "center", "top-center"],
+        choices=list(VALID_ANCHORS),
         default=meta["default_anchor"],
         help="Anchor point of the dancer (default bottom-center = feet stand on y).",
     )
@@ -567,23 +1092,37 @@ def main() -> int:
     parser.add_argument("--flip", action="store_true", help="Horizontally mirror the dancer.")
     parser.add_argument(
         "--ground-line",
-        choices=["on", "off"],
-        default="on",
-        help="Draw the signature white horizontal stage line under the dancer's feet (default on).",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="Horizontal stage line under feet: 'auto' (off when standing on real ledge, smart width in open space), 'on', or 'off'.",
     )
     parser.add_argument("--no-ground-line", action="store_true", help="Alias for --ground-line off.")
-    parser.add_argument("--line-width", type=float, default=1.0, help="Normalized ground-line width 0..1 (default 1.0).")
+    parser.add_argument(
+        "--line-width",
+        type=float,
+        default=None,
+        help="Normalized ground-line width 0..1 (default: auto-sized in auto mode, 1.0 in on mode).",
+    )
     parser.add_argument("--line-thickness", type=float, default=1.0, help="Ground-line thickness multiplier (default 1.0).")
-    parser.add_argument("--color", default="#FFFFFF", help="Stroke color as #RRGGBB or 'auto' (default #FFFFFF).")
+    parser.add_argument(
+        "--color",
+        default="auto",
+        help="Stroke color: 'auto' (white normally, dark charcoal on very bright overcast/white areas) or #RRGGBB.",
+    )
     parser.add_argument("--opacity", type=float, default=1.0, help="Overlay opacity 0..1 (default 1.0).")
     parser.add_argument(
         "--shadow",
         default="auto",
-        help="Soft dark drop shadow behind white strokes: 'auto' (only on bright areas) or float 0..1.",
+        help="Soft dark drop shadow behind light strokes: 'auto' (bright areas only) or float 0..1.",
     )
     parser.add_argument("--speed", type=float, default=1.0, help="Dance playback speed multiplier (default 1.0).")
     parser.add_argument("--offset", type=float, default=0.0, help="Start offset in seconds into the 10.1s dance (default 0.0).")
-    parser.add_argument("--duration", type=float, default=0.0, help="Output duration in seconds (default: 10.1s for image, full length for video).")
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=0.0,
+        help="Output duration in seconds (default: 10.1s for image, full length for video).",
+    )
     parser.add_argument("--fps", type=float, default=0.0, help="Output FPS (default: 30 for image, source FPS for video).")
     parser.add_argument("--max-size", type=int, default=1920, help="Cap long edge in pixels, 0 for native (default 1920).")
     parser.add_argument("--aspect", default="original", help="Output aspect ratio: original, 9:16, 3:4, 1:1, 16:9.")
@@ -596,9 +1135,11 @@ def main() -> int:
     parser.add_argument("--soundtrack", default="", help="Optional custom audio/video file to use as soundtrack.")
     parser.add_argument("--bgm-volume", type=float, default=1.0, help="BGM volume multiplier (default 1.0; e.g. 0.75 for mix).")
     parser.add_argument("--crf", type=int, default=17, help="H.264 CRF quality (lower=sharper, default 17).")
-    parser.add_argument("--no-qa", action="store_true", help="Skip generating qa_keyframes.jpg and cover.png.")
 
     args = parser.parse_args()
+
+    if (args.x is None) != (args.y is None):
+        raise ValueError("Provide both --x and --y together, or omit both for content-aware auto placement.")
 
     input_path = Path(args.input).expanduser().resolve()
     if not input_path.is_file():
@@ -612,26 +1153,26 @@ def main() -> int:
         out_dir = out_arg
         final_mp4 = out_dir / "output.mp4"
     out_dir.mkdir(parents=True, exist_ok=True)
-    tmp_video = out_dir / f"._{final_mp4.stem}_video_only.mp4"
 
     ffmpeg = find_ffmpeg()
     media_type = detect_media_type(input_path)
     aspect_tuple = parse_aspect(args.aspect)
-    draw_line = (args.ground_line == "on") and (not args.no_ground_line)
     opacity = float(np.clip(args.opacity, 0.0, 1.0))
     speed = max(0.1, float(args.speed))
+    base_scale = float(np.clip(args.scale, 0.2, 3.0))
 
-    # Load dancer alpha pack
+    # Load 303-frame dancer alpha pack
     alpha_pack = np.load(ASSETS_DIR / "dancer_alpha.npz")["alpha"]  # (303, H, W) uint8
     if args.flip:
         alpha_pack = alpha_pack[:, :, ::-1].copy()
     anim_fps = float(meta["fps"])
     anim_n = int(alpha_pack.shape[0])
     sprite_src_h, sprite_src_w = alpha_pack.shape[1], alpha_pack.shape[2]
+    base_bottom_ratio = float(meta.get("base_bottom_ratio", 0.993))
 
-    # Prepare source geometry & sample frame for auto-contrast checks
     input_has_audio = False
     base_image_rgb: Optional[np.ndarray] = None
+    sample_frames: list[np.ndarray] = []
 
     if media_type == "image":
         with Image.open(input_path) as im:
@@ -654,7 +1195,7 @@ def main() -> int:
         out_fps = float(args.fps) if args.fps > 0 else anim_fps
         target_dur = float(args.duration) if args.duration > 0 else float(meta["duration_sec"])
         total_frames = max(1, int(round(target_dur * out_fps)))
-        sample_rgb = base_image_rgb
+        sample_frames = [base_image_rgb]
         crop_filter = ""
     else:
         vinfo = probe_media_with_ffmpeg(ffmpeg, input_path)
@@ -675,36 +1216,81 @@ def main() -> int:
             vf_parts.append(f"fps={out_fps:.6f}")
         crop_filter = ",".join(vf_parts)
 
-        # Decode one sample frame (at ~25% of video) for auto color/shadow estimation
-        seek_t = min(max(0.0, src_dur * 0.25), max(0.0, src_dur - 0.1))
-        sample_cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", f"{seek_t:.3f}", "-i", str(input_path)]
-        if crop_filter:
-            sample_cmd += ["-vf", crop_filter]
-        sample_cmd += ["-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-        sproc = subprocess.run(sample_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if len(sproc.stdout) == out_w * out_h * 3:
-            sample_rgb = np.frombuffer(sproc.stdout, dtype=np.uint8).reshape(out_h, out_w, 3)
-        else:
-            sample_rgb = np.full((out_h, out_w, 3), 80, dtype=np.uint8)
+        eff_sample_dur = min(src_dur, target_dur) if (src_dur > 0 and target_dur > 0) else max(src_dur, target_dur)
+        sample_frames = sample_video_frames(ffmpeg, input_path, crop_filter, out_w, out_h, eff_sample_dur)
 
-    # Compute sprite pixel size matching Douyin reference proportion
+    # Content analysis when auto placement or auto ground-line is active
+    ground_mode = "off" if args.no_ground_line else args.ground_line
+    need_content_maps = (args.x is None) or (ground_mode == "auto")
+    ww, wh, integrals = _analyze_content_maps(sample_frames) if need_content_maps else (0, 0, {})
+
+    if args.x is not None and args.y is not None:
+        placement = DancerPlacement(
+            x=float(np.clip(args.x, 0.0, 1.0)),
+            y=float(np.clip(args.y, 0.0, 1.0)),
+            scale=base_scale,
+            anchor=args.anchor,
+            perched=False,
+        )
+    else:
+        placement = auto_plan_dancer(
+            ww=ww,
+            wh=wh,
+            integrals=integrals,
+            sprite_src_w=sprite_src_w,
+            sprite_src_h=sprite_src_h,
+            meta=meta,
+            base_scale=base_scale,
+            ink_color=args.color,
+        )
+
     min_dim = float(min(out_w, out_h))
-    target_sprite_h = max(24, int(round(float(meta["height_ratio_min_dim"]) * min_dim * float(args.scale))))
+    target_sprite_h = max(24, int(round(float(meta["height_ratio_min_dim"]) * min_dim * placement.scale)))
     target_sprite_w = max(24, int(round(target_sprite_h * (sprite_src_w / float(sprite_src_h)))))
-    left_x, top_y, feet_y = compute_placement(out_w, out_h, target_sprite_w, target_sprite_h, args.x, args.y, args.anchor)
+    left_x, top_y, feet_y = compute_placement(
+        out_w,
+        out_h,
+        target_sprite_w,
+        target_sprite_h,
+        placement.x,
+        placement.y,
+        placement.anchor,
+        base_bottom_ratio,
+    )
     line_thickness_px = max(2.0, float(meta["ground_line_thickness_ratio"]) * min_dim * float(args.line_thickness))
 
-    # Resolve ink color & adaptive shadow
-    bg_luma = sample_region_luma(sample_rgb, left_x, top_y, target_sprite_w, target_sprite_h)
+    if ground_mode == "off":
+        draw_line = False
+        line_width_norm = 0.0
+    elif ground_mode == "on":
+        draw_line = True
+        line_width_norm = float(np.clip(args.line_width if args.line_width is not None else 1.0, 0.05, 1.0))
+    else:
+        draw_line, line_width_norm = resolve_auto_ground_line(
+            ww=ww,
+            wh=wh,
+            integrals=integrals,
+            out_w=out_w,
+            out_h=out_h,
+            left_x=left_x,
+            feet_y=feet_y,
+            sprite_w=target_sprite_w,
+            sprite_h=target_sprite_h,
+            perched_hint=placement.perched,
+            requested_line_width=args.line_width,
+        )
+
+    # Resolve ink color & adaptive shadow behind the visible dancer interior
+    bg_luma = sample_region_luma(sample_frames, left_x, top_y, target_sprite_w, target_sprite_h)
     if args.color.strip().lower() == "auto":
-        color_rgb = (28, 28, 32) if bg_luma > 220.0 else (255, 255, 255)
+        color_rgb = (30, 30, 34) if bg_luma > 210.0 else (255, 255, 255)
     else:
         color_rgb = parse_hex_color(args.color)
 
     is_light_ink = (0.299 * color_rgb[0] + 0.587 * color_rgb[1] + 0.114 * color_rgb[2]) > 140.0
     if str(args.shadow).strip().lower() == "auto":
         if is_light_ink and bg_luma > 175.0:
-            shadow_strength = float(np.clip((bg_luma - 175.0) / 65.0 * 0.42, 0.0, 0.42))
+            shadow_strength = float(np.clip((bg_luma - 175.0) / 65.0 * 0.58, 0.0, 0.58))
         else:
             shadow_strength = 0.0
     else:
@@ -722,195 +1308,139 @@ def main() -> int:
         a_f = resize_alpha_sharp(alpha_pack[anim_idx], target_sprite_w, target_sprite_h)
         sh_f: Optional[np.ndarray] = None
         if shadow_strength > 0.001:
-            blurred = cv2.GaussianBlur(a_f, (0, 0), sigmaX=shadow_sigma, sigmaY=shadow_sigma)
+            blurred = blur_alpha_map(a_f, shadow_sigma)
             sh_f = np.zeros_like(blurred)
             sh_f[shadow_offset:, :] = blurred[:-shadow_offset, :]
         alpha_cache[anim_idx] = (a_f, sh_f)
         return a_f, sh_f
 
-    # Spawn FFmpeg H.264 encoder
-    enc_cmd = [
-        ffmpeg,
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-vcodec",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{out_w}x{out_h}",
-        "-r",
-        f"{out_fps:.6f}",
-        "-i",
-        "-",
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        str(int(args.crf)),
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        str(tmp_video),
-    ]
-    enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert enc_proc.stdin is not None
+    center_x_px = int(round(placement.x * out_w))
 
-    # Track 6 QA keyframes evenly spaced across the output (keep last target safely inside actual video frame count)
-    qa_targets: set[int] = set()
-    cover_target = 0
-    if total_frames > 0:
-        end_idx = max(0, total_frames - 1) if media_type == "image" else max(0, int(math.floor(total_frames * 0.96)))
-        qa_targets = set(int(round(x)) for x in np.linspace(0, end_idx, 6))
-        cover_target = min(end_idx, max(0, int(round(1.5 * out_fps))))
-    qa_captured: list[Tuple[float, np.ndarray]] = []
-    cover_rgb: Optional[np.ndarray] = None
-    last_frame_item: Optional[Tuple[float, np.ndarray]] = None
+    with _make_temp_dir(out_dir) as tmp_dir:
+        tmp_video = Path(tmp_dir) / "video_only.mp4"
+        enc_cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-vcodec",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{out_w}x{out_h}",
+            "-r",
+            f"{out_fps:.6f}",
+            "-i",
+            "-",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            str(int(args.crf)),
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(tmp_video),
+        ]
+        enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert enc_proc.stdin is not None
 
-    frames_written = 0
-    center_x_px = int(round(args.x * out_w))
+        frames_written = 0
+        try:
+            if media_type == "image":
+                assert base_image_rgb is not None
+                baked_bg = base_image_rgb.copy()
+                if draw_line:
+                    draw_ground_line(
+                        baked_bg,
+                        feet_y=feet_y,
+                        center_x=center_x_px,
+                        line_width_norm=line_width_norm,
+                        thickness_px=line_thickness_px,
+                        color_rgb=color_rgb,
+                        opacity=opacity,
+                        shadow_strength=shadow_strength,
+                    )
 
-    try:
-        if media_type == "image":
-            assert base_image_rgb is not None
-            # Pre-bake static ground line onto a copy of the base image for extra speed!
-            baked_bg = base_image_rgb.copy()
-            if draw_line:
-                draw_ground_line(
-                    baked_bg,
-                    feet_y=feet_y,
-                    center_x=center_x_px,
-                    line_width_norm=float(args.line_width),
-                    thickness_px=line_thickness_px,
-                    color_rgb=color_rgb,
-                    opacity=opacity,
-                    shadow_strength=shadow_strength,
-                )
-
-            for i in range(total_frames):
-                t_sec = i / out_fps
-                anim_idx = int(math.floor((t_sec * speed + float(args.offset)) * anim_fps)) % anim_n
-                a_f, sh_f = get_sprite_frame(anim_idx)
-                frame = baked_bg.copy()
-                blend_sprite(frame, a_f, sh_f, left_x, top_y, color_rgb, opacity, shadow_strength)
-                enc_proc.stdin.write(frame.tobytes())
-                if i in qa_targets:
-                    qa_captured.append((t_sec, frame.copy()))
-                if i == cover_target:
-                    cover_rgb = frame.copy()
-                frames_written += 1
-        else:
-            dec_cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(input_path)]
-            if crop_filter:
-                dec_cmd += ["-vf", crop_filter]
-            if args.duration > 0:
-                dec_cmd += ["-t", f"{target_dur:.6f}"]
-            dec_cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-            dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            assert dec_proc.stdout is not None
-            frame_bytes = out_w * out_h * 3
-            try:
-                while True:
-                    if args.duration > 0 and total_frames > 0 and frames_written >= total_frames:
-                        break
-                    raw = dec_proc.stdout.read(frame_bytes)
-                    if len(raw) < frame_bytes:
-                        break
-                    t_sec = frames_written / out_fps
+                for i in range(total_frames):
+                    t_sec = i / out_fps
                     anim_idx = int(math.floor((t_sec * speed + float(args.offset)) * anim_fps)) % anim_n
                     a_f, sh_f = get_sprite_frame(anim_idx)
-                    frame = np.frombuffer(raw, dtype=np.uint8).reshape(out_h, out_w, 3).copy()
-                    if draw_line:
-                        draw_ground_line(
-                            frame,
-                            feet_y=feet_y,
-                            center_x=center_x_px,
-                            line_width_norm=float(args.line_width),
-                            thickness_px=line_thickness_px,
-                            color_rgb=color_rgb,
-                            opacity=opacity,
-                            shadow_strength=shadow_strength,
-                        )
+                    frame = baked_bg.copy()
                     blend_sprite(frame, a_f, sh_f, left_x, top_y, color_rgb, opacity, shadow_strength)
                     enc_proc.stdin.write(frame.tobytes())
-                    if frames_written in qa_targets or (not qa_targets and frames_written % max(1, int(out_fps)) == 0 and len(qa_captured) < 6):
-                        qa_captured.append((t_sec, frame.copy()))
-                    if frames_written == cover_target or cover_rgb is None:
-                        cover_rgb = frame.copy()
-                    last_frame_item = (t_sec, frame)
                     frames_written += 1
-            finally:
-                dec_proc.stdout.close()
-                dec_proc.wait()
-            if len(qa_captured) < 6 and last_frame_item is not None:
-                qa_captured.append((last_frame_item[0], last_frame_item[1].copy()))
-    finally:
-        enc_proc.stdin.close()
-        enc_err = enc_proc.stderr.read().decode("utf-8", errors="replace") if enc_proc.stderr else ""
-        ret = enc_proc.wait()
-        if ret != 0:
-            raise RuntimeError(f"FFmpeg encoding failed (code {ret}):\n{enc_err}")
+            else:
+                dec_cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(input_path)]
+                if crop_filter:
+                    dec_cmd += ["-vf", crop_filter]
+                if args.duration > 0:
+                    dec_cmd += ["-t", f"{target_dur:.6f}"]
+                dec_cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+                dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                assert dec_proc.stdout is not None
+                frame_bytes = out_w * out_h * 3
+                try:
+                    while True:
+                        if args.duration > 0 and total_frames > 0 and frames_written >= total_frames:
+                            break
+                        raw = dec_proc.stdout.read(frame_bytes)
+                        if len(raw) < frame_bytes:
+                            break
+                        t_sec = frames_written / out_fps
+                        anim_idx = int(math.floor((t_sec * speed + float(args.offset)) * anim_fps)) % anim_n
+                        a_f, sh_f = get_sprite_frame(anim_idx)
+                        frame = np.frombuffer(raw, dtype=np.uint8).reshape(out_h, out_w, 3).copy()
+                        if draw_line:
+                            draw_ground_line(
+                                frame,
+                                feet_y=feet_y,
+                                center_x=center_x_px,
+                                line_width_norm=line_width_norm,
+                                thickness_px=line_thickness_px,
+                                color_rgb=color_rgb,
+                                opacity=opacity,
+                                shadow_strength=shadow_strength,
+                            )
+                        blend_sprite(frame, a_f, sh_f, left_x, top_y, color_rgb, opacity, shadow_strength)
+                        enc_proc.stdin.write(frame.tobytes())
+                        frames_written += 1
+                finally:
+                    dec_proc.stdout.close()
+                    dec_proc.wait()
+        finally:
+            enc_proc.stdin.close()
+            enc_err = enc_proc.stderr.read().decode("utf-8", errors="replace") if enc_proc.stderr else ""
+            ret = enc_proc.wait()
+            if ret != 0:
+                raise RuntimeError(f"FFmpeg encoding failed (code {ret}):\n{enc_err}")
 
-    if frames_written == 0:
-        raise RuntimeError("No frames were rendered from the input media.")
+        if frames_written == 0:
+            raise RuntimeError("No frames were rendered from the input media.")
 
-    actual_dur = frames_written / out_fps
-    soundtrack_path = Path(args.soundtrack).expanduser().resolve() if args.soundtrack else None
-    resolved_audio = mux_audio(
-        ffmpeg=ffmpeg,
-        video_only_mp4=tmp_video,
-        final_mp4=final_mp4,
-        actual_duration=actual_dur,
-        audio_mode=args.audio,
-        input_path=input_path,
-        input_has_audio=input_has_audio,
-        ref_audio_path=ASSETS_DIR / "reference.m4a",
-        soundtrack_override=soundtrack_path,
-        bgm_volume=float(args.bgm_volume),
-    )
+        actual_dur = frames_written / out_fps
+        soundtrack_path = Path(args.soundtrack).expanduser().resolve() if args.soundtrack else None
+        mux_audio(
+            ffmpeg=ffmpeg,
+            video_only_mp4=tmp_video,
+            final_mp4=final_mp4,
+            actual_duration=actual_dur,
+            audio_mode=args.audio,
+            input_path=input_path,
+            input_has_audio=input_has_audio,
+            ref_audio_path=ASSETS_DIR / "reference.m4a",
+            soundtrack_override=soundtrack_path,
+            bgm_volume=float(args.bgm_volume),
+        )
 
-    qa_path = out_dir / "qa_keyframes.jpg"
-    cover_path = out_dir / "cover.png"
-    if not args.no_qa:
-        if qa_captured:
-            save_qa_contact_sheet(qa_captured, qa_path)
-        if cover_rgb is not None:
-            Image.fromarray(cover_rgb).save(cover_path)
-
-    report = {
-        "status": "success",
-        "skill": "doodle-dancer-overlay",
-        "input_type": media_type,
-        "output_mp4": str(final_mp4),
-        "qa_keyframes": str(qa_path) if (not args.no_qa and qa_path.is_file()) else None,
-        "cover": str(cover_path) if (not args.no_qa and cover_path.is_file()) else None,
-        "width": out_w,
-        "height": out_h,
-        "fps": round(out_fps, 3),
-        "frames": frames_written,
-        "duration_sec": round(actual_dur, 3),
-        "audio_mode": resolved_audio,
-        "placement": {
-            "x": args.x,
-            "y": args.y,
-            "anchor": args.anchor,
-            "scale": args.scale,
-            "sprite_px": [target_sprite_w, target_sprite_h],
-            "feet_y_px": feet_y,
-            "ground_line": draw_line,
-            "color_rgb": list(color_rgb),
-            "shadow_strength": round(shadow_strength, 3),
-            "local_bg_luma": round(bg_luma, 1),
-        },
-    }
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print(_format_output_path(final_mp4))
     return 0
 
 
